@@ -137,7 +137,9 @@ pub fn check_matvecs(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&x_buf, &x);
         let y_buf = metal.new_buffer_f32(gw.rows);
         let cb = metal.queue.new_command_buffer();
-        metal.encode_matvec(cb, &gw, &x_buf, 0, &y_buf);
+        let enc = metal.new_encoder(cb);
+        metal.encode_matvec(enc, &gw, &x_buf, 0, &y_buf);
+        enc.end_encoding();
         cb.commit();
         cb.wait_until_completed();
         let y = read_f32(&y_buf, gw.rows);
@@ -202,7 +204,9 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
                 .unwrap_or(1.0);
             let scale_buf = layer.gate_up_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
             let cb = metal.queue.new_command_buffer();
-            metal.encode_moe_gate_up(&cb, &layer.gate_up, &x_buf, &ids_buf, &scale_buf, &m.scratch.h);
+            let enc = metal.new_encoder(cb);
+            metal.encode_moe_gate_up(enc, &layer.gate_up, &x_buf, &ids_buf, &scale_buf, &m.scratch.h);
+            enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
             let h = read_f32(&m.scratch.h, 8 * N_FF);
@@ -246,7 +250,9 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
             h_all[..N_FF].copy_from_slice(&hv);
             write_f32(&m.scratch.h, &h_all);
             let cb = metal.queue.new_command_buffer();
-            metal.encode_moe_down(&cb, &layer.down, &m.scratch.h, &ids_buf, &scale_buf, &m.scratch.per_expert);
+            let enc = metal.new_encoder(cb);
+            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &ids_buf, &scale_buf, &m.scratch.per_expert);
+            enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
             let out = read_f32(&m.scratch.per_expert, 8 * N_EMBD);
@@ -303,7 +309,9 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     let tok_norm = read_f32(&m.tok_norm, N_EMBD);
     for token in [32269u32, 200001, 154554] {
         let cb = metal.queue.new_command_buffer();
-        metal.encode_embed(cb, token, &m.token_embd, &m.tok_norm, &m.scratch.cur);
+        let enc = metal.new_encoder(cb);
+        metal.encode_embed(enc, token, &m.token_embd, &m.tok_norm, &m.scratch.cur);
+        enc.end_encoding();
         cb.commit();
         cb.wait_until_completed();
         let got = read_f32(&m.scratch.cur, N_EMBD);
@@ -322,7 +330,9 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     let head_raw = m.gguf.tensor_raw("output.weight").to_vec();
     let vocab = 4096usize; // first rows only (CPU reference is slow)
     let cb = metal.queue.new_command_buffer();
-    metal.encode_lm_head(&cb, &m.output, &m.scratch.final_normed, &m.scratch.logits, vocab as u32, m.cfg.final_logit_softcapping);
+    let enc = metal.new_encoder(cb);
+    metal.encode_lm_head(enc, &m.output, &m.scratch.final_normed, &m.scratch.logits, vocab as u32, m.cfg.final_logit_softcapping);
+    enc.end_encoding();
     cb.commit();
     cb.wait_until_completed();
     let got = read_f32(&m.scratch.logits, vocab);
@@ -374,9 +384,11 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
     let sc = &m.scratch;
     let qk_clip = m.cfg.qk_clip;
     let rel_clip = m.cfg.rel_clip;
-    let run = |metal: &super::metal_ctx::InkMetal, f: &dyn Fn(&metal::CommandBufferRef)| {
+    let run = |metal: &super::metal_ctx::InkMetal, f: &dyn Fn(&metal::ComputeCommandEncoderRef)| {
         let cb = metal.queue.new_command_buffer();
-        f(cb);
+        let enc = metal.new_encoder(cb);
+        f(enc);
+        enc.end_encoding();
         cb.commit();
         cb.wait_until_completed();
     };
@@ -386,7 +398,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let x = lcg_vec(N_EMBD, 3);
         let w = read_f32(&layer.ffn_norm, N_EMBD);
         write_f32(&sc.cur, &x);
-        run(&metal, &|cb| metal.encode_rms_norm(cb, &sc.cur, 0, &layer.ffn_norm, &sc.ffn_normed, N_EMBD as u32, eps));
+        run(&metal, &|enc| metal.encode_rms_norm(enc, &sc.cur, 0, &layer.ffn_norm, &sc.ffn_normed, N_EMBD as u32, eps));
         let inv = rms_inv(&x, eps);
         let expect: Vec<f32> = x.iter().zip(&w).map(|(a, b)| a * inv * b).collect();
         ok &= close("rms_norm", &read_f32(&sc.ffn_normed, N_EMBD), &expect, 1e-4);
@@ -395,7 +407,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
     {
         let v = lcg_vec(1024, 5);
         write_f32(&sc.v_c, &v);
-        run(&metal, &|cb| metal.encode_rms_norm_v(cb, &sc.v_c, &sc.v, eps));
+        run(&metal, &|enc| metal.encode_rms_norm_v(enc, &sc.v_c, &sc.v, eps));
         let mut expect = vec![0.0f32; 1024];
         for h in 0..8 {
             let inv = rms_inv(&v[h * 128..(h + 1) * 128], eps);
@@ -423,7 +435,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let qc = read_f32(&layer.q_clip, 3072);
         write_f32(&sc.q_raw, &q);
         for tau in [1.0f32, 1.37] {
-            run(&metal, &|cb| metal.encode_q_clip(cb, &sc.q_raw, &layer.q_clip, tau, &sc.q));
+            run(&metal, &|enc| metal.encode_q_clip(enc, &sc.q_raw, &layer.q_clip, tau, &sc.q));
             ok &= close(
                 &format!("q_clip tau={tau}"),
                 &read_f32(&sc.q, 3072),
@@ -433,12 +445,12 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         }
         let k = lcg_vec(1024, 8);
         write_f32(&sc.k_c, &k);
-        run(&metal, &|cb| metal.encode_k_clip(cb, &sc.k_c, &sc.k));
+        run(&metal, &|enc| metal.encode_k_clip(enc, &sc.k_c, &sc.k));
         ok &= close("k_clip", &read_f32(&sc.k, 1024), &clip(&k, &vec![1.0; 1024], qk_clip, 1.0, 128), 1e-4);
         let r = lcg_vec(384, 9);
         let rc = read_f32(&layer.rel_clip, 384);
         write_f32(&sc.r_raw, &r);
-        run(&metal, &|cb| metal.encode_r_clip(cb, &sc.r_raw, &layer.rel_clip, 1.21, &sc.r));
+        run(&metal, &|enc| metal.encode_r_clip(enc, &sc.r_raw, &layer.rel_clip, 1.21, &sc.r));
         ok &= close("r_clip", &read_f32(&sc.r, 384), &clip(&r, &rc, rel_clip, 1.21, 16), 1e-4);
     }
     // ---- short conv: static taps + state shift, and dynamic per-head taps
@@ -450,8 +462,8 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let x = lcg_vec(N_EMBD, 12);
         let wc = read_f32(&layer.attn_post_conv, 4 * N_EMBD);
         write_f32(&sc.wo_out, &x);
-        run(&metal, &|cb| {
-            metal.encode_conv(cb, &sc.wo_out, &layer.attn_post_conv, None, &conv_state, &sc.wo_conv, N_EMBD, 2048, scale)
+        run(&metal, &|enc| {
+            metal.encode_conv(enc, &sc.wo_out, &layer.attn_post_conv, None, &conv_state, &sc.wo_conv, N_EMBD, 2048, scale)
         });
         let mut expect = vec![0.0f32; N_EMBD];
         for c in 0..N_EMBD {
@@ -486,8 +498,8 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let taps = lcg_vec(32, 15);
         write_f32(&sc.k0, &x);
         write_f32(&sc.dyn_k, &taps);
-        run(&metal, &|cb| {
-            metal.encode_conv(cb, &sc.k0, &layer.k_conv, Some((&sc.dyn_k, 8)), &conv_state, &sc.k_c, 1024, 0, 1.0 / 3.0)
+        run(&metal, &|enc| {
+            metal.encode_conv(enc, &sc.k0, &layer.k_conv, Some((&sc.dyn_k, 8)), &conv_state, &sc.k_c, 1024, 0, 1.0 / 3.0)
         });
         let mut expect = vec![0.0f32; 1024];
         for c in 0..1024 {
@@ -507,7 +519,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let rel_bias = f32_tensor_f32(&m.gguf, "blk.6.attn_rel_bias.weight");
         write_f32(&sc.r, &r);
         write_f32(&sc.sinks, &sinks);
-        run(&metal, &|cb| metal.encode_table_build(cb, &layer.rel_bias, &sc.r, &sc.sinks, &sc.table));
+        run(&metal, &|enc| metal.encode_table_build(enc, &layer.rel_bias, &sc.r, &sc.sinks, &sc.table));
         let mut expect = vec![0.0f32; 24 * 1025];
         for h in 0..24 {
             for d in 0..1024 {
@@ -541,8 +553,8 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.q, &q);
         let table = read_f32(&sc.table, 24 * 1025);
         for (pos, window, label) in [(37u32, 0u32, "attn full (pos 37)"), (1500u32, 1024u32, "attn SWA ring (pos 1500)")] {
-            run(&metal, &|cb| {
-                metal.encode_attn(cb, &sc.q, &kbuf, &vbuf, &sc.table, &sc.attn_out, pos, cap as u32, window)
+            run(&metal, &|enc| {
+                metal.encode_attn(enc, &sc.q, &kbuf, &vbuf, &sc.table, &sc.attn_out, pos, cap as u32, window)
             });
             let start = if window != 0 { pos + 1 - window } else { 0 };
             let mut expect = vec![0.0f32; 3072];
@@ -582,7 +594,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.blocks, &blocks);
         write_f32(&sc.cur, &cur);
         write_f32(&sc.msg, &queries);
-        run(&metal, &|cb| metal.encode_mix(cb, &sc.blocks, 3, &sc.cur, &sc.msg, &sc.attn_in, 3));
+        run(&metal, &|enc| metal.encode_mix(enc, &sc.blocks, 3, &sc.cur, &sc.msg, &sc.attn_in, 3));
         let norm = |v: &[f32]| -> Vec<f32> {
             let inv = rms_inv(v, 1e-6);
             v.iter().map(|a| a * inv).collect()
@@ -611,7 +623,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.in_qn, &cur);
         write_f32(&sc.in_kn, &msg);
         let ctrl = layer.ctrl.as_ref().unwrap()[0].clone();
-        run(&metal, &|cb| metal.encode_control(cb, &sc.in_qn, 0, &sc.in_kn, 0, &ctrl.down, &ctrl.gain, &ctrl.forget, &sc.in_vn));
+        run(&metal, &|enc| metal.encode_control(enc, &sc.in_qn, 0, &sc.in_kn, 0, &ctrl.down, &ctrl.gain, &ctrl.forget, &sc.in_vn));
         let down = read_f32(&ctrl.down, 64 * 4608);
         let gain = read_f32(&ctrl.gain, 64 * N_EMBD);
         let forget = read_f32(&ctrl.forget, 64 * N_EMBD);
@@ -637,7 +649,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.ffn_normed, &x);
         let gate = f32_tensor_f32(&m.gguf, "blk.6.ffn_gate_inp.weight");
         let bias = read_f32(&layer.exp_probs_b, 128);
-        run(&metal, &|cb| metal.encode_router(cb, &sc.ffn_normed, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, &sc.router_wts, m.cfg.expert_weights_scale));
+        run(&metal, &|enc| metal.encode_router(enc, &sc.ffn_normed, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, &sc.router_wts, m.cfg.expert_weights_scale));
         let sig: Vec<f32> = (0..128).map(|e| {
             let l: f32 = (0..N_EMBD).map(|i| gate[e * N_EMBD + i] * x[i]).sum();
             1.0 / (1.0 + (-l).exp())
@@ -665,9 +677,9 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let v: Vec<f32> = lcg_vec(1024, 29).iter().map(|v| (v * 64.0).round() / 64.0).collect();
         write_f32(&sc.k, &k);
         write_f32(&sc.v, &v);
-        run(&metal, &|cb| {
-            metal.encode_kv_append(cb, &kbuf, &vbuf, &sc.k, &sc.v, 1500, cap as u32, true);
-            metal.encode_kv_append(cb, &kbuf, &vbuf, &sc.k, &sc.v, 37, cap as u32, false);
+        run(&metal, &|enc| {
+            metal.encode_kv_append(enc, &kbuf, &vbuf, &sc.k, &sc.v, 1500, cap as u32, true);
+            metal.encode_kv_append(enc, &kbuf, &vbuf, &sc.k, &sc.v, 37, cap as u32, false);
         });
         let kh = unsafe { std::slice::from_raw_parts(kbuf.contents() as *const u16, cap * 1024) };
         let vh = unsafe { std::slice::from_raw_parts(vbuf.contents() as *const u16, cap * 1024) };
@@ -682,9 +694,9 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.gate_logits, &g);
         write_f32(&sc.cur, &a[..N_EMBD]);
         write_f32(&sc.inp_sa, &g[..N_EMBD]);
-        run(&metal, &|cb| {
-            metal.encode_sigmoid_mul(cb, &sc.attn_out, &sc.gate_logits, &sc.attn_gated, 3072);
-            metal.encode_add(cb, &sc.inp_sa, &sc.cur, &sc.ffn_in, N_EMBD as u32);
+        run(&metal, &|enc| {
+            metal.encode_sigmoid_mul(enc, &sc.attn_out, &sc.gate_logits, &sc.attn_gated, 3072);
+            metal.encode_add(enc, &sc.inp_sa, &sc.cur, &sc.ffn_in, N_EMBD as u32);
         });
         ok &= close("sigmoid_mul", &read_f32(&sc.attn_gated, 3072), &a.iter().zip(&g).map(|(x, y)| x * (1.0 / (1.0 + (-y).exp()))).collect::<Vec<_>>(), 1e-4);
         ok &= close("add", &read_f32(&sc.ffn_in, N_EMBD), &a[..N_EMBD].iter().zip(&g[..N_EMBD]).map(|(x, y)| x + y).collect::<Vec<_>>(), 1e-5);
@@ -697,7 +709,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let mut peek = logits.clone();
         peek[top] = 5.0;
         write_f32(&sc.logits, &peek);
-        run(&metal, &|cb| metal.encode_argmax(cb, &sc.logits, &out_tok, 5000));
+        run(&metal, &|enc| metal.encode_argmax(enc, &sc.logits, &out_tok, 5000));
         let got = unsafe { *(out_tok.contents() as *const i32) };
         let am_ok = got == top as i32;
         println!("  {:<46} {}", "argmax", if am_ok { "ok" } else { "MISMATCH" });

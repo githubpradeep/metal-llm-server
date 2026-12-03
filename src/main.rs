@@ -397,6 +397,16 @@ fn main() {
             gen_s,
             n_out as f32 / gen_s
         );
+        if std::env::var("INK2_PROFILE").is_ok() {
+            let total = model.metal.encoder_count();
+            let per_tok = total as f64 / (ids.len() + n_out).max(1) as f64;
+            println!(
+                "profile: {} compute encoders over {} token passes = {:.1} encoders/token",
+                total,
+                ids.len() + n_out,
+                per_tok
+            );
+        }
         return;
     }
     if args.iter().any(|a| a == "--inkling2-serve") {

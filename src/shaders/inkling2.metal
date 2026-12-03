@@ -1298,6 +1298,296 @@ kernel void ink2_embed_iq4xs(
 }
 
 // ===========================================================================
+// ===========================================================================
+// Row-batched matvecs: y[row] = dot(x, W_row), NR8 rows per threadgroup with
+// the 32 activations of a chunk held in registers and reused across the rows.
+//
+// The naive one-row-per-threadgroup form re-read the whole activation vector
+// once per row (a 2304-row projection read 28 MB of x; the 201024-row LM head
+// read ~1.8 GB), which dominated decode time. Here the lanes of one simdgroup
+// walk the row's 32-value chunks (lane -> chunk index, flattened over blocks),
+// so x is read once per threadgroup and the weights are streamed row by row.
+//
+// grid: (ceil(rows / 8),) x 32
+#define NR8 8
+
+// Per-chunk partial dot of one row's block: `c` selects the 32-value chunk
+// inside the block, `xv` holds those 32 activations.
+static inline float dchunk_f32(device const uchar *blk, uint c, thread const float *xv) {
+    device const float *w = (device const float *)blk + c * 32;
+    float acc = 0.0f;
+    for (uint u = 0; u < 32; ++u) acc += w[u] * xv[u];
+    return acc;
+}
+
+static inline float dchunk_bf16(device const uchar *blk, uint c, thread const float *xv) {
+    device const uchar *w = blk + c * 64;
+    float acc = 0.0f;
+    for (uint u = 0; u < 32; ++u) acc += bf16le(w + u * 2) * xv[u];
+    return acc;
+}
+
+static inline float dchunk_q8_0(device const uchar *blk, uint c, thread const float *xv) {
+    device const uchar *qs = blk + 2; // one 32-value block per chunk
+    float acc = 0.0f;
+    for (uint u = 0; u < 32; ++u) acc += (float)((int8_t)qs[u]) * xv[u];
+    return acc * f16le(blk);
+}
+
+static inline float dchunk_q4_k(device const uchar *blk, uint c, thread const float *xv) {
+    // 256-value block: chunk c covers values [c*32, c*32+32); two chunks share
+    // one 64-value scale/min pair, low nibbles first then high nibbles.
+    float d = f16le(blk), dmin = f16le(blk + 2);
+    device const uchar *scales = blk + 4;
+    device const uchar *q = blk + 16 + (c / 2) * 32;
+    uchar sc, m;
+    k4_scale_min(2 * (c / 2) + (c % 2), scales, sc, m);
+    float dl = d * (float)sc, mn = dmin * (float)m;
+    bool hi = (c % 2) != 0;
+    float acc = 0.0f;
+    for (uint l = 0; l < 32; ++l) {
+        float w = dl * (float)(hi ? (q[l] >> 4) : (q[l] & 0xF)) - mn;
+        acc += w * xv[l];
+    }
+    return acc;
+}
+
+static inline float dchunk_q5_k(device const uchar *blk, uint c, thread const float *xv) {
+    float d = f16le(blk), dmin = f16le(blk + 2);
+    device const uchar *scales = blk + 4;
+    device const uchar *qh = blk + 16;
+    device const uchar *q = blk + 48 + (c / 2) * 32;
+    uint g = c / 2;
+    uchar sc, m;
+    k4_scale_min(2 * g + (c % 2), scales, sc, m);
+    float dl = d * (float)sc, mn = dmin * (float)m;
+    bool hi = (c % 2) != 0;
+    uchar bit = (uchar)(1u << (2 * g + (hi ? 1 : 0)));
+    float acc = 0.0f;
+    for (uint l = 0; l < 32; ++l) {
+        float qv = hi ? (float)(q[l] >> 4) : (float)(q[l] & 0xF);
+        if (qh[l] & bit) qv += 16.0f;
+        acc += (dl * qv - mn) * xv[l];
+    }
+    return acc;
+}
+
+static inline float dchunk_q6_k(device const uchar *blk, uint c, thread const float *xv) {
+    // 256 values: chunk c is one 32-value quarter. Within a 128-value half the
+    // quarters are (low nibbles ql[l], low nibbles ql[l+32], high nibbles
+    // ql[l], high nibbles ql[l+32]), each with scales at sc[(l/16) + 2*quarter].
+    device const uchar *ql = blk;
+    device const uchar *qh = blk + 128;
+    device const uchar *sc = blk + 192;
+    float d = f16le(blk + 208);
+    uint hq = c / 4, q = c % 4;
+    device const uchar *qlh = ql + hq * 64;
+    device const uchar *qhh = qh + hq * 32;
+    device const uchar *sch = sc + hq * 8;
+    bool hi = q >= 2;
+    uint qoff = (q % 2) ? 32 : 0;
+    float acc = 0.0f;
+    for (uint l = 0; l < 32; ++l) {
+        uchar ql6 = hi ? (qlh[l + qoff] >> 4) : (qlh[l + qoff] & 0xF);
+        uchar qh2 = (qhh[l] >> (2 * q)) & 3;
+        float qv = (float)((int)(ql6 | (qh2 << 4)) - 32);
+        float s = (float)(int8_t)sch[(l / 16) + 2 * q];
+        acc += d * s * qv * xv[l];
+    }
+    return acc;
+}
+
+static inline float dchunk_iq3_xxs(device const uchar *blk, uint c, thread const float *xv) {
+    // 256 values: 8 sub-blocks of 32; chunk c is sub-block c
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;    // 64 grid indices
+    device const uchar *sas = blk + 66;  // 32 scales+signs
+    uint aux = as_type<uint>(uchar4(sas[4 * c + 0], sas[4 * c + 1], sas[4 * c + 2], sas[4 * c + 3]));
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    float acc = 0.0f;
+    for (uint l = 0; l < 4; ++l) {
+        uchar signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        uchar4 b1 = as_type<uchar4>(iq3xxs_grid[qs[8 * c + 2 * l + 0]]);
+        uchar4 b2 = as_type<uchar4>(iq3xxs_grid[qs[8 * c + 2 * l + 1]]);
+        for (uint u = 0; u < 4; ++u) {
+            float v1 = db * (float)b1[u] * ((signs & kmask_iq2xs[u + 0]) ? -1.0f : 1.0f);
+            float v2 = db * (float)b2[u] * ((signs & kmask_iq2xs[u + 4]) ? -1.0f : 1.0f);
+            acc += v1 * xv[l * 8 + u + 0] + v2 * xv[l * 8 + u + 4];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_iq1_s(device const uchar *blk, uint c, thread const float *xv) {
+    // 256 values: 8 sub-blocks of 32 (block is 50 bytes: d, qs[32], qh[8])
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;
+    device const uchar *qh = blk + 34;
+    uint qh_ib = as_type<uint16_t>(uchar2(qh[2 * c + 0], qh[2 * c + 1]));
+    float dl = d * (2.0f * (float)((qh_ib >> 12) & 7) + 1.0f);
+    float delta = (qh_ib & 0x8000) ? -kIQ1SDelta : kIQ1SDelta;
+    float acc = 0.0f;
+    for (uint l = 0; l < 4; ++l) {
+        uint idx = (uint)qs[4 * c + l] | ((((qh_ib >> (3 * l)) & 7)) << 8);
+        ulong grid = iq1s_grid[idx];
+        for (uint u = 0; u < 8; ++u) {
+            int b = (int)((grid >> (8 * u)) & 0xFF);
+            if (b >= 128) b -= 256;
+            acc += dl * ((float)b + delta) * xv[l * 8 + u];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_iq2_xxs(device const uchar *blk, uint c, thread const float *xv) {
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;
+    uint a0 = as_type<uint>(uchar4(qs[8 * c + 0], qs[8 * c + 1], qs[8 * c + 2], qs[8 * c + 3]));
+    uint a1 = as_type<uint>(uchar4(qs[8 * c + 4], qs[8 * c + 5], qs[8 * c + 6], qs[8 * c + 7]));
+    float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+    float acc = 0.0f;
+    for (uint l = 0; l < 4; ++l) {
+        ulong grid = iq2xxs_grid[(a0 >> (8 * l)) & 0xFF];
+        uchar signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+        for (uint u = 0; u < 8; ++u) {
+            float wv = (float)((grid >> (8 * u)) & 0xFF) * db;
+            acc += ((signs & kmask_iq2xs[u]) ? -wv : wv) * xv[l * 8 + u];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_iq2_xs(device const uchar *blk, uint c, thread const float *xv) {
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;
+    device const uchar *scales = blk + 66;
+    float db0 = d * (0.5f + (float)(scales[c] & 0xF)) * 0.25f;
+    float db1 = d * (0.5f + (float)(scales[c] >> 4)) * 0.25f;
+    float acc = 0.0f;
+    for (uint l = 0; l < 4; ++l) {
+        uint q = as_type<uint16_t>(uchar2(qs[8 * c + 2 * l + 0], qs[8 * c + 2 * l + 1]));
+        ulong grid = iq2xs_grid[q & 511];
+        uchar signs = ksigns_iq2xs[q >> 9];
+        float dl = (l < 2) ? db0 : db1;
+        for (uint u = 0; u < 8; ++u) {
+            float wv = (float)((grid >> (8 * u)) & 0xFF) * dl;
+            acc += ((signs & kmask_iq2xs[u]) ? -wv : wv) * xv[l * 8 + u];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_iq2_s(device const uchar *blk, uint c, thread const float *xv) {
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;     // 32 grid, then 32 signs
+    device const uchar *qh = blk + 66;
+    device const uchar *scales = blk + 74;
+    float db0 = d * (0.5f + (float)(scales[c] & 0xF)) * 0.25f;
+    float db1 = d * (0.5f + (float)(scales[c] >> 4)) * 0.25f;
+    float acc = 0.0f;
+    for (uint l = 0; l < 4; ++l) {
+        uint idx = (uint)qs[4 * c + l] | (((uint)qh[c] << (8 - 2 * l)) & 0x300);
+        uchar sg = qs[32 + 4 * c + l];
+        float dl = (l < 2) ? db0 : db1;
+        for (uint u = 0; u < 8; ++u) {
+            float wv = (float)((iq2s_grid[idx] >> (8 * u)) & 0xFF) * dl;
+            acc += ((sg & kmask_iq2xs[u]) ? -wv : wv) * xv[l * 8 + u];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_q2_0(device const uchar *blk, uint c, thread const float *xv) {
+    // 64 values: chunk c covers values [c*32, c*32+32)
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2 + c * 8;
+    float acc = 0.0f;
+    for (uint j = 0; j < 8; ++j) {
+        uchar byte = qs[j];
+        for (uint u = 0; u < 4; ++u) {
+            int q = (int)((byte >> (2 * u)) & 3) - 1;
+            acc += (float)q * d * xv[j * 4 + u];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_nvfp4(device const uchar *blk, uint c, thread const float *xv) {
+    // 64 values in 4 sub-blocks of 16: chunk c covers sub-blocks 2c and 2c+1
+    float acc = 0.0f;
+    for (uint h = 0; h < 2; ++h) {
+        uint s = 2 * c + h;
+        float d = ue4m3(blk[s]);
+        device const uchar *qs = blk + 4 + s * 8;
+        thread const float *xhalf = xv + h * 16;
+        for (uint j = 0; j < 8; ++j) {
+            uchar byte = qs[j];
+            acc += d * (float)kvalues_fp4[byte & 0xF] * xhalf[j];
+            acc += d * (float)kvalues_fp4[byte >> 4] * xhalf[8 + j];
+        }
+    }
+    return acc;
+}
+
+static inline float dchunk_iq4_xs(device const uchar *blk, uint c, thread const float *xv) {
+    // 256 values: chunk c is one 32-value sub-block
+    float d = f16le(blk);
+    uint scales_h = as_type<uint16_t>(uchar2(blk[2], blk[3]));
+    int ls = ((blk[4 + c / 2] >> (4 * (c % 2))) & 0xF) | (int)((scales_h >> (2 * c)) & 3) << 4;
+    float dl = d * (float)(ls - 32);
+    device const uchar *q = blk + 8 + c * 16;
+    float acc = 0.0f;
+    for (uint j = 0; j < 16; ++j) {
+        acc += dl * (float)kvalues_iq4nl[q[j] & 0xF] * xv[j];
+        acc += dl * (float)kvalues_iq4nl[q[j] >> 4] * xv[16 + j];
+    }
+    return acc;
+}
+
+// Rows of a row-batched matvec: threads of one simdgroup walk the flattened
+// (block, chunk) space of a row, NR8 rows share the loaded activations.
+#define MATVEC_NR8(name, DCHUNK, BLK_ELEMS, BLK_BYTES)                                 \
+kernel void name(                                                                       \
+    device const uchar *w [[buffer(0)]],                                                \
+    device const float *x [[buffer(1)]],                                                \
+    device float *y [[buffer(2)]],                                                      \
+    constant uint &in_dim [[buffer(3)]],                                                \
+    constant uint &n_rows [[buffer(4)]],                                                \
+    uint tg [[threadgroup_position_in_grid]],                                           \
+    uint tid [[thread_index_in_threadgroup]])                                           \
+{                                                                                       \
+    const uint nb = in_dim / BLK_ELEMS;                                                 \
+    const uint n_chunks = nb * (BLK_ELEMS / 32);                                        \
+    const uint row0 = tg * NR8;                                                         \
+    device const uchar *base = w + (size_t)row0 * nb * BLK_BYTES;                        \
+    float acc[NR8];                                                                     \
+    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;                                       \
+    for (uint ci = tid; ci < n_chunks; ci += 32) {                                      \
+        uint ib = ci / (BLK_ELEMS / 32);                                                \
+        uint c = ci % (BLK_ELEMS / 32);                                                 \
+        float xv[32];                                                                   \
+        for (uint u = 0; u < 32; ++u) xv[u] = x[ib * BLK_ELEMS + c * 32 + u];           \
+        for (uint r = 0; r < NR8; ++r) {                                                \
+            device const uchar *blk = base + ((size_t)r * nb + ib) * BLK_BYTES;         \
+            acc[r] += DCHUNK(blk, c, xv);                                               \
+        }                                                                               \
+    }                                                                                   \
+    for (uint r = 0; r < NR8; ++r) {                                                    \
+        float s = simd_sum(acc[r]);                                                     \
+        if (tid == 0 && row0 + r < n_rows) y[row0 + r] = s;                             \
+    }                                                                                   \
+}
+
+MATVEC_NR8(ink2_mv8_f32, dchunk_f32, 32, 128)
+MATVEC_NR8(ink2_mv8_bf16, dchunk_bf16, 32, 64)
+MATVEC_NR8(ink2_mv8_q8_0, dchunk_q8_0, 32, 34)
+MATVEC_NR8(ink2_mv8_q4_k, dchunk_q4_k, 256, 144)
+MATVEC_NR8(ink2_mv8_q5_k, dchunk_q5_k, 256, 176)
+MATVEC_NR8(ink2_mv8_q6_k, dchunk_q6_k, 256, 210)
+MATVEC_NR8(ink2_mv8_iq3_xxs, dchunk_iq3_xxs, 256, 98)
+MATVEC_NR8(ink2_mv8_iq4_xs, dchunk_iq4_xs, 256, 136)
+
+// ===========================================================================
 // Matvecs: y[row] = dot(x, W_row).  grid: (rows,) x 32 (one simdgroup).
 // One thread owns whole quant blocks at indices tid, tid+32, ...
 
@@ -1522,39 +1812,34 @@ kernel void ink2_matvec_iq3_xxs(
 
 // LM head: IQ4_XS rows, final-logit softcap, padded vocab slice.
 kernel void ink2_lm_head_iq4xs(
-    device const uchar *w [[buffer(0)]],       // [2304, 201024]
+    device const uchar *w [[buffer(0)]],       // [2304, vocab]
     device const float *x [[buffer(1)]],       // [2304] (final normed)
     device float *logits [[buffer(2)]],        // [vocab_used]
     constant uint &vocab_used [[buffer(3)]],
     constant float &softcap [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]],
+    uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    device const uchar *wr = w + (size_t)row * 136 * 9;
-    float acc = 0.0f;
-    for (uint ib = tid; ib < 9; ib += 32) {
-        device const uchar *blk = wr + (size_t)ib * 136;
-        float d = f16le(blk);
-        uint scales_h = as_type<uint16_t>(uchar2(blk[2], blk[3]));
-        device const uchar *scales_l = blk + 4;
-        device const uchar *qs = blk + 8;
-        device const float *xb = x + ib * 256;
-        for (uint sb = 0; sb < 8; ++sb) {
-            int ls = ((scales_l[sb / 2] >> (4 * (sb % 2))) & 0xF)
-                   | (int)((scales_h >> (2 * sb)) & 3) << 4;
-            float dl = d * (float)(ls - 32);
-            // values 0..15 = low nibbles of the 16 bytes, 16..31 = high nibbles
-            for (uint j = 0; j < 16; ++j) {
-                uchar q = qs[sb * 16 + j];
-                float lo = dl * (float)kvalues_iq4nl[q & 0xF];
-                float hi = dl * (float)kvalues_iq4nl[q >> 4];
-                acc += lo * xb[sb * 32 + j] + hi * xb[sb * 32 + 16 + j];
-            }
+    // row-batched like ink2_mv8_iq4_xs: NR8 vocab rows share the activations
+    const uint nb = N_EMBD / 256;
+    const uint n_chunks = nb * 8;
+    const uint row0 = tg * NR8;
+    device const uchar *base = w + (size_t)row0 * nb * 136;
+    float acc[NR8];
+    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;
+    for (uint ci = tid; ci < n_chunks; ci += 32) {
+        uint ib = ci / 8, c = ci % 8;
+        float xv[32];
+        for (uint u = 0; u < 32; ++u) xv[u] = x[ib * 256 + c * 32 + u];
+        for (uint r = 0; r < NR8; ++r) {
+            acc[r] += dchunk_iq4_xs(base + ((size_t)r * nb + ib) * 136, c, xv);
         }
     }
-    float s = simd_sum(acc);
-    if (tid == 0 && row < vocab_used) {
-        logits[row] = softcap > 0.0f ? softcap * tanh(s / softcap) : s;
+    for (uint r = 0; r < NR8; ++r) {
+        float s = simd_sum(acc[r]);
+        if (tid == 0 && row0 + r < vocab_used) {
+            logits[row0 + r] = softcap > 0.0f ? softcap * tanh(s / softcap) : s;
+        }
     }
 }
 
@@ -1972,6 +2257,94 @@ static inline float situ(float g, float u) {
     float up = kSituLBeta * tanh(u / kSituLBeta);
     return act * up;
 }
+
+// Row-batched experts: NR8 output rows per threadgroup, activations in
+// registers. grid: (ceil(rows / 8),) per expert.  8 experts are dispatched in
+// one grid by packing (expert, row-block) into the threadgroup index.
+
+#define MOE_GATE_UP_R8(name, DCHUNK, BLK_ELEMS, BLK_BYTES)                              \
+kernel void name(                                                                        \
+    device const uchar *blob [[buffer(0)]],   /* [n_expert][2*N_FF, N_EMBD] */            \
+    device const float *x [[buffer(1)]],                                                 \
+    device const int32_t *ids [[buffer(2)]],                                             \
+    device const float *scales [[buffer(3)]],                                            \
+    device float *h [[buffer(4)]],                                                       \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint tid [[thread_index_in_threadgroup]])                                            \
+{                                                                                        \
+    const uint nb = N_EMBD / BLK_ELEMS;                                                  \
+    const uint n_chunks = nb * (BLK_ELEMS / 32);                                         \
+    const uint row_blocks = (N_FF + NR8 - 1) / NR8;                                      \
+    uint e = tg / row_blocks;                                                            \
+    uint row0 = (tg % row_blocks) * NR8;   /* gate row; up row = N_FF + row0 */           \
+    if (row0 >= N_FF) return;                                                            \
+    device const uchar *eb = blob + (size_t)ids[e] * 2 * N_FF * nb * BLK_BYTES;           \
+    device const uchar *gb = eb + (size_t)row0 * nb * BLK_BYTES;                          \
+    device const uchar *ub = eb + (size_t)(N_FF + row0) * nb * BLK_BYTES;                 \
+    float accg[NR8], accu[NR8];                                                          \
+    for (uint r = 0; r < NR8; ++r) { accg[r] = 0.0f; accu[r] = 0.0f; }                   \
+    for (uint ci = tid; ci < n_chunks; ci += 32) {                                       \
+        uint ib = ci / (BLK_ELEMS / 32);                                                 \
+        uint c = ci % (BLK_ELEMS / 32);                                                  \
+        float xv[32];                                                                    \
+        for (uint u = 0; u < 32; ++u) xv[u] = x[ib * BLK_ELEMS + c * 32 + u];            \
+        for (uint r = 0; r < NR8; ++r) {                                                 \
+            size_t off = ((size_t)r * nb + ib) * BLK_BYTES;                              \
+            accg[r] += DCHUNK(gb + off, c, xv);                                          \
+            accu[r] += DCHUNK(ub + off, c, xv);                                          \
+        }                                                                                \
+    }                                                                                    \
+    float sc = scales[ids[e]];                                                           \
+    for (uint r = 0; r < NR8; ++r) {                                                     \
+        float g = simd_sum(accg[r]);                                                     \
+        float u = simd_sum(accu[r]);                                                     \
+        if (tid == 0 && row0 + r < N_FF) h[(size_t)e * N_FF + row0 + r] = situ(sc * g, sc * u); \
+    }                                                                                    \
+}
+
+#define MOE_DOWN_R8(name, DCHUNK, BLK_ELEMS, BLK_BYTES)                                  \
+kernel void name(                                                                        \
+    device const uchar *blob [[buffer(0)]],   /* [n_expert][N_EMBD, N_FF] */              \
+    device const float *h [[buffer(1)]],                                                 \
+    device const int32_t *ids [[buffer(2)]],                                             \
+    device const float *scales [[buffer(3)]],                                            \
+    device float *out [[buffer(4)]],                                                     \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint tid [[thread_index_in_threadgroup]])                                            \
+{                                                                                        \
+    const uint nb = N_FF / BLK_ELEMS;                                                    \
+    const uint n_chunks = nb * (BLK_ELEMS / 32);                                         \
+    const uint row_blocks = (N_EMBD + NR8 - 1) / NR8;                                     \
+    uint e = tg / row_blocks;                                                            \
+    uint row0 = (tg % row_blocks) * NR8;                                                 \
+    if (row0 >= N_EMBD) return;                                                          \
+    device const uchar *eb = blob + (size_t)ids[e] * N_EMBD * nb * BLK_BYTES;              \
+    device const uchar *wb = eb + (size_t)row0 * nb * BLK_BYTES;                          \
+    device const float *he = h + (size_t)e * N_FF;                                       \
+    float acc[NR8];                                                                      \
+    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;                                        \
+    for (uint ci = tid; ci < n_chunks; ci += 32) {                                       \
+        uint ib = ci / (BLK_ELEMS / 32);                                                 \
+        uint c = ci % (BLK_ELEMS / 32);                                                  \
+        float xv[32];                                                                    \
+        for (uint u = 0; u < 32; ++u) xv[u] = he[ib * BLK_ELEMS + c * 32 + u];           \
+        for (uint r = 0; r < NR8; ++r) {                                                 \
+            acc[r] += DCHUNK(wb + ((size_t)r * nb + ib) * BLK_BYTES, c, xv);             \
+        }                                                                                \
+    }                                                                                    \
+    float sc = scales[ids[e]];                                                           \
+    for (uint r = 0; r < NR8; ++r) {                                                     \
+        float s = simd_sum(acc[r]);                                                      \
+        if (tid == 0 && row0 + r < N_EMBD) out[(size_t)e * N_EMBD + row0 + r] = sc * s;  \
+    }                                                                                    \
+}
+
+MOE_GATE_UP_R8(ink2_moe_gate_up_situ_iq1_s_r8, dchunk_iq1_s, 256, 50)
+MOE_GATE_UP_R8(ink2_moe_gate_up_situ_iq2_xxs_r8, dchunk_iq2_xxs, 256, 66)
+MOE_GATE_UP_R8(ink2_moe_gate_up_situ_iq2_xs_r8, dchunk_iq2_xs, 256, 74)
+MOE_GATE_UP_R8(ink2_moe_gate_up_situ_iq2_s_r8, dchunk_iq2_s, 256, 82)
+MOE_DOWN_R8(ink2_moe_down_q2_0_r8, dchunk_q2_0, 64, 18)
+MOE_DOWN_R8(ink2_moe_down_nvfp4_r8, dchunk_nvfp4, 64, 36)
 
 #define MOE_GATE_UP_SITU(kernel_name, DOT_BLK, BLK_BYTES, BLK_ELEMS)                 \
 kernel void kernel_name(                                                            \

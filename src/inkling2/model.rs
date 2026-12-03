@@ -186,6 +186,11 @@ pub struct Inkling2GpuModel {
     pub pos: u32,
     /// Host-side block-residual count (grows to 4 by the final block).
     pub n_blocks: u32,
+    /// Profiling knobs (INK2_ABLATE=attn,moe): drop a phase to time the rest.
+    pub ablate_attn: bool,
+    pub ablate_moe: bool,
+    pub ablate_proj: bool,
+    pub ablate_ffn: bool,
 }
 
 impl Inkling2GpuModel {
@@ -357,6 +362,11 @@ impl Inkling2GpuModel {
         }
 
         let tok = crate::gguf::build_tokenizer_from_gguf(path);
+        let ablate = std::env::var("INK2_ABLATE").unwrap_or_default();
+        let ablate_attn = ablate.contains("attn");
+        let ablate_moe = ablate.contains("moe");
+        let ablate_proj = ablate.contains("proj");
+        let ablate_ffn = ablate.contains("ffn");
 
         Ok(Self {
             gguf,
@@ -375,6 +385,10 @@ impl Inkling2GpuModel {
             out_token_buf,
             pos: 0,
             n_blocks: 0,
+            ablate_attn,
+            ablate_moe,
+            ablate_proj,
+            ablate_ffn,
         })
     }
 

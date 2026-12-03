@@ -445,3 +445,90 @@ Acceptance is the structural limit: at 42% accept and 1.85 tok/forward, even
 free batching caps at ~1.85× per-forward cost. M7 fused gelu was a wash for
 e2e. Next levers: draft head quality (accept ~42% → 60%+), or deeper verify
 phase timing to find where the 1.6× MLP tax actually lives.
+
+---
+
+## Inkling 2 Mini (inkling2_loop) on Metal — bring-up + first perf pass (2026-12-03)
+
+Baseline: decode 6.4 tok/s, prefill 6.2 tok/s (prefill = one pass per token).
+Same-GGUF reference on this M1 Pro (unsloth llama.cpp b12858): 14.4 tok/s
+generation, ~33 tok/s prompt. Correctness oracle = that binary
+(`--inkling2-test` compares every kernel against CPU dequant / closed-form
+math, the tokenizer against `llama-tokenize`, and the continuation against the
+server's greedy output).
+
+### Measuring first
+
+`INK2_PROFILE=1` reports compute encoders per token; `INK2_ABLATE=attn,moe,
+proj,ffn` drops a phase (timing only). First breakdown at 6.4 tok/s
+(156 ms/token): attention ~0, experts 59 ms, projections 38 ms, the rest 58 ms.
+
+**Caution**: ablating the FFN (or the experts) makes decode fall to
+0.75 tok/s. Cause: NaN logits → argmax -1 → token id 4294967295 → the embed
+kernel reads ~4e9 rows past the mmap. Not a perf finding; forward_token now
+clamps the sampled id so an ablation can never index OOB.
+
+### E24. Row-batched matvecs (NR8) — the win
+
+Naive shape was one threadgroup (32 lanes) per output row, so every row re-read
+the whole activation vector: a 2304-row projection read 28 MB of x and the
+201024-row LM head ~1.8 GB. Weights were never the only stream.
+
+New `ink2_mv8_*` / `*_r8` kernels: 8 rows per threadgroup, lanes stride the
+flattened (block, 32-value chunk) space, the 32 activations of a chunk live in
+registers and are reused by all 8 rows (experts reuse across gate+up too).
+Decode 6.4 → 8.4-9.0 tok/s, prefill 6.2 → 8.6-10.8 (x-traffic cut ~8x,
+web weight streams unchanged).
+
+### E25. Encoder consolidation — no effect
+
+Each op had its own `MTLComputeCommandEncoder` (1649/token). Merging them to
+one encoder per token (Metal tracks hazards within an encoder) gives 1
+encoder/token and **zero** speed change: encoder overhead was never the
+problem at this size. Kept anyway (simpler call sites).
+
+### E26. NR8=16 rows per threadgroup — worse
+
+6.6 tok/s vs 8.4 at NR8=8: extra accumulators + xv spill registers and cut
+occupancy. 8 is the sweet spot for these shapes.
+
+### E27. fast-math — enabled, correctness unchanged
+
+First tried precise math while chasing a logit mismatch; the real causes were
+wrong constants (see below). With those fixed, `fastMathEnabled(true)` gives
+identical results — same 7/8 reference top-8 at the first content token, same
+30-token greedy match — so it stays on (llama.cpp builds the same way).
+
+### Constants that were silently wrong (all caught by the test suite)
+
+- `1/sqrt(2304)` typed as `0.020841653…` instead of `1/48 = 0.0208333…`: the
+  `mix` kernel scale, used by every attention/FFN/output mix.
+- UE4M3 subnormal: `m * 2^-9 * 0.5` implemented as `m * 2^-9` (the comment
+  even said `* 0.5`).
+- `block_iq1_s` is **50** bytes (d + qs[32] + qh[8]); I had copied IQ2_XXS's 66.
+- IQ1_S grid bytes are signed (`0xff == -1`), not unsigned.
+- IQ4_XS stores low nibbles of the 16 bytes first, then the 16 high nibbles —
+  both the embedding and the LM head had them interleaved.
+- Q5_K keeps one 32-byte `qh` for four 64-value groups (bit pair per group),
+  not a per-group slice.
+- Short-conv dynamic taps are `[n_conv, n_heads]`, i.e. `head*n_conv + lag`.
+- `n_blocks` (block-residual count) was never reset per token, so from the
+  second token on the `mix` kernel read a fifth state that does not exist.
+
+### Where the remaining time goes (9 tok/s = 111 ms/token)
+
+Experts ~60 %, projections ~10 ms, attention ~3 ms, rest (norms, mixes,
+control, convs, LM head) the remainder. Expert weight traffic is ~690 MB per
+token (48 applications × 8 experts), so at 14.4 tok/s llama.cpp is doing
+~10 GB/s and we are at ~6 GB/s: the gap is inner-loop instruction efficiency
+(byte-at-a-time grid lookups, per-value sign tests), not bandwidth.
+
+Next levers, in order:
+1. IQ expert inner loop: sign-mask XOR (`ksigns64`) + `float4` dot instead of
+   a branch per value; expect 1.3-1.6x on the expert kernels.
+2. Batched prefill. Two options: (a) layer-outer / token-inner chunking so a
+   chunk reuses expert weights out of SLC — no new math, moderate rewrite of
+   the forward loop, valid because K/V for every chunk token can be computed
+   before the per-token attention; (b) real grouped GEMM with GPU-side
+   expert→token bucketing (indirect dispatch), ~S× weight reuse, much larger.
+3. Fuse q/k/v into one matvec (needs a stacked weight copy at load).

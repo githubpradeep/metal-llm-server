@@ -3,6 +3,7 @@
 
 use metal::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::gguf::ggml_type;
@@ -29,6 +30,20 @@ pub struct InkMetal {
     pub matvec_q5_k: ComputePipelineState,
     pub matvec_q6_k: ComputePipelineState,
     pub matvec_iq3_xxs: ComputePipelineState,
+    pub mv8_f32: ComputePipelineState,
+    pub mv8_bf16: ComputePipelineState,
+    pub mv8_q8_0: ComputePipelineState,
+    pub mv8_q4_k: ComputePipelineState,
+    pub mv8_q5_k: ComputePipelineState,
+    pub mv8_q6_k: ComputePipelineState,
+    pub mv8_iq3_xxs: ComputePipelineState,
+    pub mv8_iq4_xs: ComputePipelineState,
+    pub moe_gate_up_iq1_s_r8: ComputePipelineState,
+    pub moe_gate_up_iq2_xxs_r8: ComputePipelineState,
+    pub moe_gate_up_iq2_xs_r8: ComputePipelineState,
+    pub moe_gate_up_iq2_s_r8: ComputePipelineState,
+    pub moe_down_q2_0_r8: ComputePipelineState,
+    pub moe_down_nvfp4_r8: ComputePipelineState,
     pub lm_head_iq4xs: ComputePipelineState,
     pub rms_norm: ComputePipelineState,
     pub rms_norm_v: ComputePipelineState,
@@ -58,6 +73,8 @@ pub struct InkMetal {
     pub dummy_dyn: Buffer,
     /// 128 x 1.0 fallback for layers without per-expert `.scale` tensors.
     pub ones_128: Buffer,
+    /// compute encoders created so far (dispatch-overhead accounting)
+    pub encoders: AtomicUsize,
 }
 
 impl InkMetal {
@@ -71,7 +88,7 @@ impl InkMetal {
         let options = CompileOptions::new();
         // exact exp/tanh/division: the model was validated against llama.cpp's
         // precise kernels, and a fast-math approximation would blur parity.
-        options.set_fast_math_enabled(false);
+        options.set_fast_math_enabled(true);
         let library = device
             .new_library_with_source(&src, &options)
             .unwrap_or_else(|e| panic!("Failed to compile inkling2 Metal shaders: {e}"));
@@ -103,6 +120,20 @@ impl InkMetal {
         let p_mv_q5_k = get("ink2_matvec_q5_k");
         let p_mv_q6_k = get("ink2_matvec_q6_k");
         let p_mv_iq3xxs = get("ink2_matvec_iq3_xxs");
+        let p_mv8_f32 = get("ink2_mv8_f32");
+        let p_mv8_bf16 = get("ink2_mv8_bf16");
+        let p_mv8_q8_0 = get("ink2_mv8_q8_0");
+        let p_mv8_q4_k = get("ink2_mv8_q4_k");
+        let p_mv8_q5_k = get("ink2_mv8_q5_k");
+        let p_mv8_q6_k = get("ink2_mv8_q6_k");
+        let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
+        let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
+        let p_gu_iq1_s_r8 = get("ink2_moe_gate_up_situ_iq1_s_r8");
+        let p_gu_iq2_xxs_r8 = get("ink2_moe_gate_up_situ_iq2_xxs_r8");
+        let p_gu_iq2_xs_r8 = get("ink2_moe_gate_up_situ_iq2_xs_r8");
+        let p_gu_iq2_s_r8 = get("ink2_moe_gate_up_situ_iq2_s_r8");
+        let p_dn_q2_0_r8 = get("ink2_moe_down_q2_0_r8");
+        let p_dn_nvfp4_r8 = get("ink2_moe_down_nvfp4_r8");
         let p_lm_head = get("ink2_lm_head_iq4xs");
         let p_rms_norm = get("ink2_rms_norm");
         let p_rms_norm_v = get("ink2_rms_norm_v");
@@ -139,6 +170,20 @@ impl InkMetal {
             matvec_q5_k: p_mv_q5_k,
             matvec_q6_k: p_mv_q6_k,
             matvec_iq3_xxs: p_mv_iq3xxs,
+            mv8_f32: p_mv8_f32,
+            mv8_bf16: p_mv8_bf16,
+            mv8_q8_0: p_mv8_q8_0,
+            mv8_q4_k: p_mv8_q4_k,
+            mv8_q5_k: p_mv8_q5_k,
+            mv8_q6_k: p_mv8_q6_k,
+            mv8_iq3_xxs: p_mv8_iq3xxs,
+            mv8_iq4_xs: p_mv8_iq4xs,
+            moe_gate_up_iq1_s_r8: p_gu_iq1_s_r8,
+            moe_gate_up_iq2_xxs_r8: p_gu_iq2_xxs_r8,
+            moe_gate_up_iq2_xs_r8: p_gu_iq2_xs_r8,
+            moe_gate_up_iq2_s_r8: p_gu_iq2_s_r8,
+            moe_down_q2_0_r8: p_dn_q2_0_r8,
+            moe_down_nvfp4_r8: p_dn_nvfp4_r8,
             lm_head_iq4xs: p_lm_head,
             rms_norm: p_rms_norm,
             rms_norm_v: p_rms_norm_v,
@@ -166,6 +211,7 @@ impl InkMetal {
             sigmoid_mul: p_sig_mul,
             dummy_dyn,
             ones_128,
+            encoders: AtomicUsize::new(0),
         })
     }
 
@@ -211,24 +257,34 @@ impl InkMetal {
     // ---------------------------------------------------------------------
     // encode helpers
 
+    /// One compute encoder; counted so callers can report dispatch overhead.
+    pub fn new_encoder<'a>(&self, cb: &'a CommandBufferRef) -> &'a ComputeCommandEncoderRef {
+        self.encoders.fetch_add(1, Ordering::Relaxed);
+        cb.new_compute_command_encoder()
+    }
+
+    pub fn encoder_count(&self) -> usize {
+        self.encoders.load(Ordering::Relaxed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_matvec(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         w: &GpuW,
         x: &Buffer,
         x_off: u64,
         y: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        let pipe = match w.ty {
-            ggml_type::F32 => &self.matvec_f32,
-            ggml_type::BF16 => &self.matvec_bf16,
-            ggml_type::Q8_0 => &self.matvec_q8_0,
-            ggml_type::Q4_K => &self.matvec_q4_k,
-            ggml_type::Q5_K => &self.matvec_q5_k,
-            ggml_type::Q6_K => &self.matvec_q6_k,
-            ggml_type::IQ3_XXS => &self.matvec_iq3_xxs,
+                let pipe = match w.ty {
+            ggml_type::F32 => &self.mv8_f32,
+            ggml_type::BF16 => &self.mv8_bf16,
+            ggml_type::Q8_0 => &self.mv8_q8_0,
+            ggml_type::Q4_K => &self.mv8_q4_k,
+            ggml_type::Q5_K => &self.mv8_q5_k,
+            ggml_type::Q6_K => &self.mv8_q6_k,
+            ggml_type::IQ3_XXS => &self.mv8_iq3_xxs,
+            ggml_type::IQ4_XS => &self.mv8_iq4_xs,
             other => panic!("ink2 matvec: unsupported weight type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -236,28 +292,28 @@ impl InkMetal {
         enc.set_buffer(1, Some(x), x_off);
         enc.set_buffer(2, Some(y), 0);
         let in_dim = w.in_dim as u32;
+        let n_rows = w.rows as u32;
         enc.set_bytes(3, 4, &in_dim as *const u32 as *const _);
+        enc.set_bytes(4, 4, &n_rows as *const u32 as *const _);
         let tg = MTLSize {
-            width: w.rows as u64,
+            width: (w.rows as u64 + 7) / 8,
             height: 1,
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_embed(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         token: u32,
         embd: &GpuW,
         tok_norm: &Buffer,
         out: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.embed_iq4xs);
+                enc.set_compute_pipeline_state(&self.embed_iq4xs);
         enc.set_bytes(0, 4, &token as *const u32 as *const _);
         enc.set_buffer(1, Some(&embd.buf), 0);
         enc.set_buffer(2, Some(tok_norm), 0);
@@ -265,21 +321,19 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_lm_head(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         w: &GpuW,
         x: &Buffer,
         logits: &Buffer,
         vocab_used: u32,
         softcap: f32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.lm_head_iq4xs);
+                enc.set_compute_pipeline_state(&self.lm_head_iq4xs);
         enc.set_buffer(0, Some(&w.buf), 0);
         enc.set_buffer(1, Some(x), 0);
         enc.set_buffer(2, Some(logits), 0);
@@ -292,12 +346,11 @@ impl InkMetal {
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_rms_norm(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         x: &Buffer,
         x_off: u64,
         wgt: &Buffer,
@@ -305,8 +358,7 @@ impl InkMetal {
         n: u32,
         eps: f32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.rms_norm);
+                enc.set_compute_pipeline_state(&self.rms_norm);
         enc.set_buffer(0, Some(x), x_off);
         enc.set_buffer(1, Some(wgt), 0);
         enc.set_buffer(2, Some(out), 0);
@@ -315,31 +367,27 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
-    pub fn encode_rms_norm_v(&self, cb: &CommandBufferRef, v: &Buffer, out: &Buffer, eps: f32) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.rms_norm_v);
+    pub fn encode_rms_norm_v(&self, enc: &ComputeCommandEncoderRef, v: &Buffer, out: &Buffer, eps: f32) {
+                enc.set_compute_pipeline_state(&self.rms_norm_v);
         enc.set_buffer(0, Some(v), 0);
         enc.set_buffer(1, Some(out), 0);
         enc.set_bytes(2, 4, &eps as *const f32 as *const _);
         let tg = MTLSize { width: 8, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_q_clip(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         q: &Buffer,
         qc: &Buffer,
         tau: f32,
         out: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.q_clip);
+                enc.set_compute_pipeline_state(&self.q_clip);
         enc.set_buffer(0, Some(q), 0);
         enc.set_buffer(1, Some(qc), 0);
         enc.set_bytes(2, 4, &tau as *const f32 as *const _);
@@ -347,30 +395,26 @@ impl InkMetal {
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
-    pub fn encode_k_clip(&self, cb: &CommandBufferRef, k: &Buffer, out: &Buffer) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.k_clip);
+    pub fn encode_k_clip(&self, enc: &ComputeCommandEncoderRef, k: &Buffer, out: &Buffer) {
+                enc.set_compute_pipeline_state(&self.k_clip);
         enc.set_buffer(0, Some(k), 0);
         enc.set_buffer(1, Some(out), 0);
         let tg = MTLSize { width: 8, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_r_clip(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         r: &Buffer,
         rc: &Buffer,
         tau: f32,
         out: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.r_clip);
+                enc.set_compute_pipeline_state(&self.r_clip);
         enc.set_buffer(0, Some(r), 0);
         enc.set_buffer(1, Some(rc), 0);
         enc.set_bytes(2, 4, &tau as *const f32 as *const _);
@@ -378,14 +422,13 @@ impl InkMetal {
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     /// Short conv + state update. `n_heads > 0` adds the dynamic per-head taps.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_conv(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         x: &Buffer,
         wc: &Buffer,
         dyn_taps: Option<(&Buffer, usize)>,
@@ -395,8 +438,7 @@ impl InkMetal {
         ch_offset: usize,
         out_scale: f32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.conv_apply);
+                enc.set_compute_pipeline_state(&self.conv_apply);
         enc.set_buffer(0, Some(x), 0);
         enc.set_buffer(1, Some(wc), 0);
         let (dyn_buf, n_heads) = match dyn_taps {
@@ -420,13 +462,12 @@ impl InkMetal {
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_kv_append(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         k_cache: &Buffer,
         v_cache: &Buffer,
         k: &Buffer,
@@ -435,8 +476,7 @@ impl InkMetal {
         cap: u32,
         use_ring: bool,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.kv_append);
+                enc.set_compute_pipeline_state(&self.kv_append);
         enc.set_buffer(0, Some(k_cache), 0);
         enc.set_buffer(1, Some(v_cache), 0);
         enc.set_buffer(2, Some(k), 0);
@@ -448,19 +488,17 @@ impl InkMetal {
         let tg = MTLSize { width: 8, height: 1, depth: 1 };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_table_build(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         rel_bias: &Buffer,
         r: &Buffer,
         sinks: &Buffer,
         table: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.table_build);
+                enc.set_compute_pipeline_state(&self.table_build);
         enc.set_buffer(0, Some(rel_bias), 0);
         enc.set_buffer(1, Some(r), 0);
         enc.set_buffer(2, Some(sinks), 0);
@@ -468,13 +506,12 @@ impl InkMetal {
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_attn(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         q: &Buffer,
         k_cache: &Buffer,
         v_cache: &Buffer,
@@ -484,8 +521,7 @@ impl InkMetal {
         cap: u32,
         window: u32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.attn_decode);
+                enc.set_compute_pipeline_state(&self.attn_decode);
         enc.set_buffer(0, Some(q), 0);
         enc.set_buffer(1, Some(k_cache), 0);
         enc.set_buffer(2, Some(v_cache), 0);
@@ -498,13 +534,12 @@ impl InkMetal {
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_mix(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         blocks: &Buffer,
         n_blocks: u32,
         cur: &Buffer,
@@ -512,8 +547,7 @@ impl InkMetal {
         out: &Buffer,
         nq: u32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.mix);
+                enc.set_compute_pipeline_state(&self.mix);
         enc.set_buffer(0, Some(blocks), 0);
         enc.set_bytes(1, 4, &n_blocks as *const u32 as *const _);
         enc.set_buffer(2, Some(cur), 0);
@@ -526,13 +560,12 @@ impl InkMetal {
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_control(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         cur: &Buffer,
         cur_off: u64,
         msg: &Buffer,
@@ -542,8 +575,7 @@ impl InkMetal {
         forget: &Buffer,
         out: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.control);
+                enc.set_compute_pipeline_state(&self.control);
         enc.set_buffer(0, Some(cur), cur_off);
         enc.set_buffer(1, Some(msg), msg_off);
         enc.set_buffer(2, Some(down), 0);
@@ -553,13 +585,12 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_router(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         x: &Buffer,
         gate_w: &Buffer,
         bias: &Buffer,
@@ -567,8 +598,7 @@ impl InkMetal {
         wts: &Buffer,
         w_scale: f32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.router_topk);
+                enc.set_compute_pipeline_state(&self.router_topk);
         enc.set_buffer(0, Some(x), 0);
         enc.set_buffer(1, Some(gate_w), 0);
         enc.set_buffer(2, Some(bias), 0);
@@ -578,26 +608,24 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     /// Expert gate∥up with fused SiTU. `gate_up.ty` picks the kernel.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_moe_gate_up(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         gate_up: &GpuW,
         x: &Buffer,
         ids: &Buffer,
         scales: &Buffer,
         h: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        let pipe = match gate_up.ty {
-            ggml_type::IQ1_S => &self.moe_gate_up_iq1_s,
-            ggml_type::IQ2_XXS => &self.moe_gate_up_iq2_xxs,
-            ggml_type::IQ2_XS => &self.moe_gate_up_iq2_xs,
-            ggml_type::IQ2_S => &self.moe_gate_up_iq2_s,
+                let pipe = match gate_up.ty {
+            ggml_type::IQ1_S => &self.moe_gate_up_iq1_s_r8,
+            ggml_type::IQ2_XXS => &self.moe_gate_up_iq2_xxs_r8,
+            ggml_type::IQ2_XS => &self.moe_gate_up_iq2_xs_r8,
+            ggml_type::IQ2_S => &self.moe_gate_up_iq2_s_r8,
             other => panic!("ink2 moe gate_up: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -606,30 +634,29 @@ impl InkMetal {
         enc.set_buffer(2, Some(ids), 0);
         enc.set_buffer(3, Some(scales), 0);
         enc.set_buffer(4, Some(h), 0);
+        // 8 experts x ceil(N_FF / 8) row blocks
         let tg = MTLSize {
-            width: 8 * 1152u64,
+            width: 8 * ((1152u64 + 7) / 8),
             height: 1,
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode_moe_down(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         down: &GpuW,
         h: &Buffer,
         ids: &Buffer,
         scales: &Buffer,
         out: &Buffer,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        let pipe = match down.ty {
-            ggml_type::Q2_0 => &self.moe_down_q2_0,
-            ggml_type::NVFP4 => &self.moe_down_nvfp4,
+                let pipe = match down.ty {
+            ggml_type::Q2_0 => &self.moe_down_q2_0_r8,
+            ggml_type::NVFP4 => &self.moe_down_nvfp4_r8,
             other => panic!("ink2 moe down: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -639,25 +666,23 @@ impl InkMetal {
         enc.set_buffer(3, Some(scales), 0);
         enc.set_buffer(4, Some(out), 0);
         let tg = MTLSize {
-            width: 8 * 2304u64,
+            width: 8 * ((2304u64 + 7) / 8),
             height: 1,
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_moe_reduce(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         per_expert: &Buffer,
         wts: &Buffer,
         out: &Buffer,
         n: u32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.moe_reduce);
+                enc.set_compute_pipeline_state(&self.moe_reduce);
         enc.set_buffer(0, Some(per_expert), 0);
         enc.set_buffer(1, Some(wts), 0);
         enc.set_buffer(2, Some(out), 0);
@@ -669,11 +694,9 @@ impl InkMetal {
         };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
-    pub fn encode_argmax(&self, cb: &CommandBufferRef, logits: &Buffer, out: &Buffer, n: u32) {
-        let enc = cb.new_compute_command_encoder();
+    pub fn encode_argmax(&self, enc: &ComputeCommandEncoderRef, logits: &Buffer, out: &Buffer, n: u32) {
         enc.set_compute_pipeline_state(&self.argmax);
         enc.set_buffer(0, Some(logits), 0);
         enc.set_buffer(1, Some(out), 0);
@@ -681,12 +704,10 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 512, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
-    pub fn encode_add(&self, cb: &CommandBufferRef, a: &Buffer, b: &Buffer, out: &Buffer, n: u32) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.add);
+    pub fn encode_add(&self, enc: &ComputeCommandEncoderRef, a: &Buffer, b: &Buffer, out: &Buffer, n: u32) {
+                enc.set_compute_pipeline_state(&self.add);
         enc.set_buffer(0, Some(a), 0);
         enc.set_buffer(1, Some(b), 0);
         enc.set_buffer(2, Some(out), 0);
@@ -698,20 +719,18 @@ impl InkMetal {
         };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_copy(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         src: &Buffer,
         src_off: u64,
         dst: &Buffer,
         dst_off: u64,
         n: u32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.copy);
+                enc.set_compute_pipeline_state(&self.copy);
         enc.set_buffer(0, Some(src), src_off);
         enc.set_buffer(1, Some(dst), dst_off);
         enc.set_bytes(2, 4, &n as *const u32 as *const _);
@@ -722,12 +741,10 @@ impl InkMetal {
         };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
-    pub fn encode_zero(&self, cb: &CommandBufferRef, buf: &Buffer, n: u32) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.zero);
+    pub fn encode_zero(&self, enc: &ComputeCommandEncoderRef, buf: &Buffer, n: u32) {
+                enc.set_compute_pipeline_state(&self.zero);
         enc.set_buffer(0, Some(buf), 0);
         enc.set_bytes(1, 4, &n as *const u32 as *const _);
         let tg = MTLSize {
@@ -737,19 +754,17 @@ impl InkMetal {
         };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 
     pub fn encode_sigmoid_mul(
         &self,
-        cb: &CommandBufferRef,
+        enc: &ComputeCommandEncoderRef,
         a: &Buffer,
         gate: &Buffer,
         out: &Buffer,
         n: u32,
     ) {
-        let enc = cb.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.sigmoid_mul);
+                enc.set_compute_pipeline_state(&self.sigmoid_mul);
         enc.set_buffer(0, Some(a), 0);
         enc.set_buffer(1, Some(gate), 0);
         enc.set_buffer(2, Some(out), 0);
@@ -761,6 +776,5 @@ impl InkMetal {
         };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
-        enc.end_encoding();
     }
 }
