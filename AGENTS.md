@@ -589,7 +589,7 @@ Result: decode 8.9 -> 10.2 (LM head) -> **11.1 tok/s** (experts), prefill
 **The lesson from (b)**: vectorising the i-quant dequant gave only ~5 %, and
 that is expected in hindsight — the op is bound by ~1 lookup per weight, and
 llama.cpp pays the same cost. Their 69 ms/token decomposes as ~55 ms experts
-plus ~14 ms everything else; ours is ~55 ms experts plus ~35 ms. So the可控
+plus ~14 ms everything else; ours is ~55 ms experts plus ~35 ms. So the addressable
 remaining decode gap is the *dense* path (projections 19 ms vs their ~9 ms,
 which they win with int8xint8 dot products after quantising activations), and
 prefill needs the grouped GEMM to amortise the lookups across tokens.
