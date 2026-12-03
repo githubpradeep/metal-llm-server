@@ -561,3 +561,35 @@ ids back per layer (48 small readbacks per chunk), bucket tokens by expert, and
 dispatch one gate_up/down per distinct expert with the dequantized weight chunk
 dotted against every token in that bucket. Expect experts 60 ms -> ~25-30 ms
 per token, i.e. prefill 11 -> ~17 tok/s. Nothing in decode changes.
+
+### E29. LM head in a linear format + vectorised i-quant dequant
+
+Two things were measured before writing any kernel.
+
+**(a) The LM head was 32 ms of every token** (`INK2_ABLATE=head`). It is
+201024 x 2304 = 246 MB of IQ4_XS read once per token, i.e. 11 GB/s, while the
+Q8_0 projections reach ~72 GB/s and an F16 matvec ~170 GB/s. The difference is
+that i-quant dequantisation costs about one codebook lookup per weight, so that
+kernel is *lookup-throughput bound*, not bandwidth bound. No amount of vector
+loads fixes it: keeping the format means paying the lookups.
+
+Fix: dequantise `output.weight` once at load into F16 (the values are exactly
+the ones the IQ4_XS blocks decode to, so logits are unchanged) and run the
+plain linear matvec plus a softcap kernel. 246 MB -> 922 MB resident and
++3.3 s load time, for 22 ms -> 5.4 ms per token.
+
+**(b) Ported the reference's expert dequantisers** into the 16-value
+`float4x4` shape (`dequant_iq1_s`, `dequant_iq2_xxs`, `dequant_iq2_xs`,
+`dequant_iq2_s`, `dequant_q2_0`, `dequant_nvfp4`) with 32-bit block loads, and
+rewrote the gate//up and down kernels to consume 16 values at a time.
+
+Result: decode 8.9 -> 10.2 (LM head) -> **11.1 tok/s** (experts), prefill
+~10.5 tok/s. Expert kernels still match the CPU dequant to 4e-5.
+
+**The lesson from (b)**: vectorising the i-quant dequant gave only ~5 %, and
+that is expected in hindsight — the op is bound by ~1 lookup per weight, and
+llama.cpp pays the same cost. Their 69 ms/token decomposes as ~55 ms experts
+plus ~14 ms everything else; ours is ~55 ms experts plus ~35 ms. So the可控
+remaining decode gap is the *dense* path (projections 19 ms vs their ~9 ms,
+which they win with int8xint8 dot products after quantising activations), and
+prefill needs the grouped GEMM to amortise the lookups across tokens.

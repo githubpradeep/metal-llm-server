@@ -203,6 +203,7 @@ pub struct Inkling2GpuModel {
     pub ablate_moe: bool,
     pub ablate_proj: bool,
     pub ablate_ffn: bool,
+    pub ablate_head: bool,
     /// prefill chunk size (INK2_CHUNK, capped at forward::CHUNK); 1 = per-token
     pub chunk: usize,
 }
@@ -246,7 +247,13 @@ impl Inkling2GpuModel {
         };
 
         let token_embd = gpuw("token_embd.weight")?;
-        let output = gpuw("output.weight")?;
+        // The LM head is read once per token (201024 x 2304 = 246 MB as IQ4_XS).
+        // i-quant dequantisation costs about one codebook lookup per weight, so
+        // that matvec runs at ~11 GB/s while our linear-format matvecs reach
+        // ~160 GB/s. Dequantise this one tensor once and keep it as F16: the
+        // values are the same ones the IQ4_XS blocks decode to, so logits are
+        // unchanged, and the per-token read becomes a plain streaming load.
+        let output = linear_output(&metal, &gguf, cfg.vocab_unpadded)?;
         let tok_norm = f32buf("token_embd_norm.weight")?;
         let output_norm = f32buf("output_norm.weight")?;
         let output_res_query = f32buf("output_res_query.weight")?;
@@ -381,6 +388,7 @@ impl Inkling2GpuModel {
         let ablate_moe = ablate.contains("moe");
         let ablate_proj = ablate.contains("proj");
         let ablate_ffn = ablate.contains("ffn");
+        let ablate_head = ablate.contains("head");
         let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
 
         Ok(Self {
@@ -404,6 +412,7 @@ impl Inkling2GpuModel {
             ablate_moe,
             ablate_proj,
             ablate_ffn,
+            ablate_head,
             chunk,
         })
     }
@@ -422,3 +431,71 @@ impl Inkling2GpuModel {
         self.n_blocks_chunk = [0; 32];
     }
 }
+
+
+/// Dequantise `output.weight` (any supported format) into F16 once, truncated to
+/// the used vocabulary, and return it as a plain linear-format weight.
+fn linear_output(
+    metal: &InkMetal,
+    gguf: &Gguf,
+    vocab: usize,
+) -> Result<GpuW, String> {
+    let info = gguf
+        .tensors
+        .get("output.weight")
+        .ok_or_else(|| "missing output.weight".to_string())?;
+    let in_dim = info.dims[0] as usize;
+    let rows = vocab.min(info.dims[1] as usize);
+    if info.ggml_type == ggml_type::F16 {
+        // already linear in F16: keep the zero-copy view, sliced by row count
+        let mut w = GpuW {
+            buf: metal.buffer_from_slice_no_copy(gguf.tensor_raw("output.weight")),
+            ty: ggml_type::F16,
+            rows,
+            in_dim,
+        };
+        w.rows = rows;
+        return Ok(w);
+    }
+    let raw = gguf.tensor_raw("output.weight");
+    let (blk_elems, blk_bytes) = crate::gguf::block_spec(info.ggml_type);
+    let row_bytes = in_dim / blk_elems * blk_bytes;
+    assert!(raw.len() >= rows * row_bytes, "output.weight too small");
+
+    let mut f16 = vec![0u16; rows * in_dim];
+    const NT: usize = 10;
+    let per = (rows + NT - 1) / NT;
+    {
+        let chunks: Vec<&mut [u16]> = f16.chunks_mut(per * in_dim).collect();
+        std::thread::scope(|s| {
+            for (t, chunk) in chunks.into_iter().enumerate() {
+                let raw = &raw[t * per * row_bytes..];
+                s.spawn(move || {
+                    let n = chunk.len() / in_dim;
+                    let mut row = vec![0.0f32; in_dim];
+                    for r in 0..n {
+                        crate::gguf::dequant_row_to_f32(
+                            info.ggml_type,
+                            &raw[r * row_bytes..],
+                            in_dim,
+                            &mut row,
+                        );
+                        let dst = &mut chunk[r * in_dim..(r + 1) * in_dim];
+                        for (d, v) in dst.iter_mut().zip(&row) {
+                            *d = crate::gpu::f32_to_f16(*v);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let bytes: Vec<u8> = f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    Ok(GpuW {
+        buf: metal.buffer_from_slice_parallel(&bytes),
+        ty: ggml_type::F16,
+        rows,
+        in_dim,
+    })
+}
+

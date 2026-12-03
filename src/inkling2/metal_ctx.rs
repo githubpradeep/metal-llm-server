@@ -31,6 +31,7 @@ pub struct InkMetal {
     pub matvec_q6_k: ComputePipelineState,
     pub matvec_iq3_xxs: ComputePipelineState,
     pub mv8_f32: ComputePipelineState,
+    pub mv8_f16: ComputePipelineState,
     pub mv8_bf16: ComputePipelineState,
     pub mv8_q8_0: ComputePipelineState,
     pub mv8_q4_k: ComputePipelineState,
@@ -38,13 +39,12 @@ pub struct InkMetal {
     pub mv8_q6_k: ComputePipelineState,
     pub mv8_iq3_xxs: ComputePipelineState,
     pub mv8_iq4_xs: ComputePipelineState,
-    pub moe_gate_up_iq1_s_r8: ComputePipelineState,
-    pub moe_gate_up_iq2_xxs_r8: ComputePipelineState,
-    pub moe_gate_up_iq2_xs_r8: ComputePipelineState,
-    pub moe_gate_up_iq2_s_r8: ComputePipelineState,
-    pub moe_down_q2_0_r8: ComputePipelineState,
-    pub moe_down_nvfp4_r8: ComputePipelineState,
-    pub lm_head_iq4xs: ComputePipelineState,
+    pub gu16_iq1_s: ComputePipelineState,
+    pub gu16_iq2_xxs: ComputePipelineState,
+    pub gu16_iq2_xs: ComputePipelineState,
+    pub gu16_iq2_s: ComputePipelineState,
+    pub dn16_q2_0: ComputePipelineState,
+    pub dn16_nvfp4: ComputePipelineState,
     pub rms_norm: ComputePipelineState,
     pub rms_norm_v: ComputePipelineState,
     pub q_clip: ComputePipelineState,
@@ -64,6 +64,7 @@ pub struct InkMetal {
     pub moe_down_q2_0: ComputePipelineState,
     pub moe_down_nvfp4: ComputePipelineState,
     pub moe_reduce: ComputePipelineState,
+    pub logit_softcap: ComputePipelineState,
     pub argmax: ComputePipelineState,
     pub add: ComputePipelineState,
     pub copy: ComputePipelineState,
@@ -121,6 +122,7 @@ impl InkMetal {
         let p_mv_q6_k = get("ink2_matvec_q6_k");
         let p_mv_iq3xxs = get("ink2_matvec_iq3_xxs");
         let p_mv8_f32 = get("ink2_mv8_f32");
+        let p_mv8_f16 = get("ink2_mv8_f16");
         let p_mv8_bf16 = get("ink2_mv8_bf16");
         let p_mv8_q8_0 = get("ink2_mv8_q8_0");
         let p_mv8_q4_k = get("ink2_mv8_q4_k");
@@ -128,13 +130,12 @@ impl InkMetal {
         let p_mv8_q6_k = get("ink2_mv8_q6_k");
         let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
         let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
-        let p_gu_iq1_s_r8 = get("ink2_moe_gate_up_situ_iq1_s_r8");
-        let p_gu_iq2_xxs_r8 = get("ink2_moe_gate_up_situ_iq2_xxs_r8");
-        let p_gu_iq2_xs_r8 = get("ink2_moe_gate_up_situ_iq2_xs_r8");
-        let p_gu_iq2_s_r8 = get("ink2_moe_gate_up_situ_iq2_s_r8");
-        let p_dn_q2_0_r8 = get("ink2_moe_down_q2_0_r8");
-        let p_dn_nvfp4_r8 = get("ink2_moe_down_nvfp4_r8");
-        let p_lm_head = get("ink2_lm_head_iq4xs");
+        let p_gu_iq1_s_r8 = get("ink2_gu16_iq1_s");
+        let p_gu_iq2_xxs_r8 = get("ink2_gu16_iq2_xxs");
+        let p_gu_iq2_xs_r8 = get("ink2_gu16_iq2_xs");
+        let p_gu_iq2_s_r8 = get("ink2_gu16_iq2_s");
+        let p_dn_q2_0_r8 = get("ink2_dn16_q2_0");
+        let p_dn_nvfp4_r8 = get("ink2_dn16_nvfp4");
         let p_rms_norm = get("ink2_rms_norm");
         let p_rms_norm_v = get("ink2_rms_norm_v");
         let p_q_clip = get("ink2_q_clip");
@@ -154,6 +155,7 @@ impl InkMetal {
         let p_dn_q2_0 = get("ink2_moe_down_q2_0");
         let p_dn_nvfp4 = get("ink2_moe_down_nvfp4");
         let p_moe_reduce = get("ink2_moe_reduce");
+        let p_logit_softcap = get("ink2_logit_softcap");
         let p_argmax = get("ink2_argmax_greedy");
         let p_add = get("ink2_add");
         let p_copy = get("ink2_copy");
@@ -171,6 +173,7 @@ impl InkMetal {
             matvec_q6_k: p_mv_q6_k,
             matvec_iq3_xxs: p_mv_iq3xxs,
             mv8_f32: p_mv8_f32,
+            mv8_f16: p_mv8_f16,
             mv8_bf16: p_mv8_bf16,
             mv8_q8_0: p_mv8_q8_0,
             mv8_q4_k: p_mv8_q4_k,
@@ -178,13 +181,12 @@ impl InkMetal {
             mv8_q6_k: p_mv8_q6_k,
             mv8_iq3_xxs: p_mv8_iq3xxs,
             mv8_iq4_xs: p_mv8_iq4xs,
-            moe_gate_up_iq1_s_r8: p_gu_iq1_s_r8,
-            moe_gate_up_iq2_xxs_r8: p_gu_iq2_xxs_r8,
-            moe_gate_up_iq2_xs_r8: p_gu_iq2_xs_r8,
-            moe_gate_up_iq2_s_r8: p_gu_iq2_s_r8,
-            moe_down_q2_0_r8: p_dn_q2_0_r8,
-            moe_down_nvfp4_r8: p_dn_nvfp4_r8,
-            lm_head_iq4xs: p_lm_head,
+            gu16_iq1_s: p_gu_iq1_s_r8,
+            gu16_iq2_xxs: p_gu_iq2_xxs_r8,
+            gu16_iq2_xs: p_gu_iq2_xs_r8,
+            gu16_iq2_s: p_gu_iq2_s_r8,
+            dn16_q2_0: p_dn_q2_0_r8,
+            dn16_nvfp4: p_dn_nvfp4_r8,
             rms_norm: p_rms_norm,
             rms_norm_v: p_rms_norm_v,
             q_clip: p_q_clip,
@@ -204,6 +206,7 @@ impl InkMetal {
             moe_down_q2_0: p_dn_q2_0,
             moe_down_nvfp4: p_dn_nvfp4,
             moe_reduce: p_moe_reduce,
+            logit_softcap: p_logit_softcap,
             argmax: p_argmax,
             add: p_add,
             copy: p_copy,
@@ -232,6 +235,15 @@ impl InkMetal {
                 MTLResourceOptions::StorageModeShared,
             )
         }
+    }
+
+    /// Copy bytes into a new shared Metal buffer.
+    pub fn buffer_from_slice_parallel(&self, data: &[u8]) -> Buffer {
+        self.device.new_buffer_with_data(
+            data.as_ptr() as *const _,
+            data.len() as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
     }
 
     pub fn new_buffer_f32(&self, len: usize) -> Buffer {
@@ -278,6 +290,7 @@ impl InkMetal {
     ) {
                 let pipe = match w.ty {
             ggml_type::F32 => &self.mv8_f32,
+            ggml_type::F16 => &self.mv8_f16,
             ggml_type::BF16 => &self.mv8_bf16,
             ggml_type::Q8_0 => &self.mv8_q8_0,
             ggml_type::Q4_K => &self.mv8_q4_k,
@@ -325,30 +338,6 @@ impl InkMetal {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_lm_head(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        w: &GpuW,
-        x: &Buffer,
-        logits: &Buffer,
-        vocab_used: u32,
-        softcap: f32,
-    ) {
-                enc.set_compute_pipeline_state(&self.lm_head_iq4xs);
-        enc.set_buffer(0, Some(&w.buf), 0);
-        enc.set_buffer(1, Some(x), 0);
-        enc.set_buffer(2, Some(logits), 0);
-        enc.set_bytes(3, 4, &vocab_used as *const u32 as *const _);
-        enc.set_bytes(4, 4, &softcap as *const f32 as *const _);
-        let tg = MTLSize {
-            width: w.rows as u64,
-            height: 1,
-            depth: 1,
-        };
-        let th = MTLSize { width: 32, height: 1, depth: 1 };
-        enc.dispatch_thread_groups(tg, th);
-    }
-
     pub fn encode_rms_norm(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -625,10 +614,10 @@ impl InkMetal {
         h: &Buffer,
     ) {
                 let pipe = match gate_up.ty {
-            ggml_type::IQ1_S => &self.moe_gate_up_iq1_s_r8,
-            ggml_type::IQ2_XXS => &self.moe_gate_up_iq2_xxs_r8,
-            ggml_type::IQ2_XS => &self.moe_gate_up_iq2_xs_r8,
-            ggml_type::IQ2_S => &self.moe_gate_up_iq2_s_r8,
+            ggml_type::IQ1_S => &self.gu16_iq1_s,
+            ggml_type::IQ2_XXS => &self.gu16_iq2_xxs,
+            ggml_type::IQ2_XS => &self.gu16_iq2_xs,
+            ggml_type::IQ2_S => &self.gu16_iq2_s,
             other => panic!("ink2 moe gate_up: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -658,8 +647,8 @@ impl InkMetal {
         out: &Buffer,
     ) {
                 let pipe = match down.ty {
-            ggml_type::Q2_0 => &self.moe_down_q2_0_r8,
-            ggml_type::NVFP4 => &self.moe_down_nvfp4_r8,
+            ggml_type::Q2_0 => &self.dn16_q2_0,
+            ggml_type::NVFP4 => &self.dn16_nvfp4,
             other => panic!("ink2 moe down: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -695,6 +684,22 @@ impl InkMetal {
             height: 1,
             depth: 1,
         };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    pub fn encode_logit_softcap(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        logits: &Buffer,
+        n: u32,
+        cap: f32,
+    ) {
+        enc.set_compute_pipeline_state(&self.logit_softcap);
+        enc.set_buffer(0, Some(logits), 0);
+        enc.set_bytes(1, 4, &n as *const u32 as *const _);
+        enc.set_bytes(2, 4, &cap as *const f32 as *const _);
+        let tg = MTLSize { width: (n as u64 + 255) / 256, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }

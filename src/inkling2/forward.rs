@@ -320,14 +320,14 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
         1,
     );
     metal.encode_rms_norm(enc, &m.scratch.final_normed, 0, &m.output_norm, &m.scratch.final_normed, N_EMBD, m.cfg.rms_eps);
-    metal.encode_lm_head(
-        enc,
-        &m.output,
-        &m.scratch.final_normed,
-        &m.scratch.logits,
-        m.cfg.vocab_unpadded as u32,
-        m.cfg.final_logit_softcapping,
-    );
+    if m.ablate_head {
+        metal.encode_zero(enc, &m.scratch.logits, m.cfg.vocab_unpadded as u32);
+    } else {
+        // output.weight is kept in a linear format (see model::linear_output):
+        // one streaming matvec, then the final-logit softcap.
+        metal.encode_matvec(enc, &m.output, &m.scratch.final_normed, 0, &m.scratch.logits);
+        metal.encode_logit_softcap(enc, &m.scratch.logits, m.cfg.vocab_unpadded as u32, m.cfg.final_logit_softcapping);
+    }
     metal.encode_argmax(enc, &m.scratch.logits, &m.out_token_buf, m.cfg.vocab_unpadded as u32);
     enc.end_encoding();
     cb.commit();

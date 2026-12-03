@@ -1298,6 +1298,32 @@ kernel void ink2_embed_iq4xs(
 }
 
 // ===========================================================================
+// Float copy of the IQ4_NL codebook: avoids an int->float conversion per value
+// (the reference kernel indexes this one, see dequantize_iq4_xs).
+constant float kvalues_iq4nl_f[16] = {
+    -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+    1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f,
+};
+
+// Dequantise the 16 values selected by `il` (0..15) of an IQ4_XS block into a
+// 4x4 register tile, reading the quant bytes as 32-bit words.
+static inline void dequant_iq4_xs(device const uchar *blk, uint il, thread float4x4 &reg) {
+    const uint ib32 = il / 2;
+    const uint sel = il % 2;
+    device const uint *q4 = (device const uint *)(blk + 8) + 4 * ib32;
+    uint scales_h = as_type<uint16_t>(uchar2(blk[2], blk[3]));
+    int ls = ((blk[4 + ib32 / 2] >> (4 * (ib32 % 2))) & 0xF)
+           | (int)((scales_h >> (2 * ib32)) & 3) << 4;
+    float d = f16le(blk) * (float)(ls - 32);
+    for (int i = 0; i < 4; ++i) {
+        uint aux = (q4[i] >> (4 * sel)) & 0x0f0f0f0fu;
+        reg[i][0] = d * kvalues_iq4nl_f[aux & 0xFF];
+        reg[i][1] = d * kvalues_iq4nl_f[(aux >> 8) & 0xFF];
+        reg[i][2] = d * kvalues_iq4nl_f[(aux >> 16) & 0xFF];
+        reg[i][3] = d * kvalues_iq4nl_f[(aux >> 24) & 0xFF];
+    }
+}
+
 // ===========================================================================
 // Row-batched matvecs: y[row] = dot(x, W_row), NR8 rows per threadgroup with
 // the 32 activations of a chunk held in registers and reused across the rows.
@@ -1317,6 +1343,13 @@ static inline float dchunk_f32(device const uchar *blk, uint c, thread const flo
     device const float *w = (device const float *)blk + c * 32;
     float acc = 0.0f;
     for (uint u = 0; u < 32; ++u) acc += w[u] * xv[u];
+    return acc;
+}
+
+static inline float dchunk_f16(device const uchar *blk, uint c, thread const float *xv) {
+    device const uchar *w = blk + c * 64;
+    float acc = 0.0f;
+    for (uint u = 0; u < 32; ++u) acc += f16le(w + u * 2) * xv[u];
     return acc;
 }
 
@@ -1579,6 +1612,7 @@ kernel void name(                                                               
 }
 
 MATVEC_NR8(ink2_mv8_f32, dchunk_f32, 32, 128)
+MATVEC_NR8(ink2_mv8_f16, dchunk_f16, 32, 64)
 MATVEC_NR8(ink2_mv8_bf16, dchunk_bf16, 32, 64)
 MATVEC_NR8(ink2_mv8_q8_0, dchunk_q8_0, 32, 34)
 MATVEC_NR8(ink2_mv8_q4_k, dchunk_q4_k, 256, 144)
@@ -1811,38 +1845,6 @@ kernel void ink2_matvec_iq3_xxs(
 }
 
 // LM head: IQ4_XS rows, final-logit softcap, padded vocab slice.
-kernel void ink2_lm_head_iq4xs(
-    device const uchar *w [[buffer(0)]],       // [2304, vocab]
-    device const float *x [[buffer(1)]],       // [2304] (final normed)
-    device float *logits [[buffer(2)]],        // [vocab_used]
-    constant uint &vocab_used [[buffer(3)]],
-    constant float &softcap [[buffer(4)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    // row-batched like ink2_mv8_iq4_xs: NR8 vocab rows share the activations
-    const uint nb = N_EMBD / 256;
-    const uint n_chunks = nb * 8;
-    const uint row0 = tg * NR8;
-    device const uchar *base = w + (size_t)row0 * nb * 136;
-    float acc[NR8];
-    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;
-    for (uint ci = tid; ci < n_chunks; ci += 32) {
-        uint ib = ci / 8, c = ci % 8;
-        float xv[32];
-        for (uint u = 0; u < 32; ++u) xv[u] = x[ib * 256 + c * 32 + u];
-        for (uint r = 0; r < NR8; ++r) {
-            acc[r] += dchunk_iq4_xs(base + ((size_t)r * nb + ib) * 136, c, xv);
-        }
-    }
-    for (uint r = 0; r < NR8; ++r) {
-        float s = simd_sum(acc[r]);
-        if (tid == 0 && row0 + r < vocab_used) {
-            logits[row0 + r] = softcap > 0.0f ? softcap * tanh(s / softcap) : s;
-        }
-    }
-}
-
 // ===========================================================================
 // RMS norms.  grid (1,) x 256, weighted.
 kernel void ink2_rms_norm(
@@ -2258,6 +2260,200 @@ static inline float situ(float g, float u) {
     return act * up;
 }
 
+
+// ---------------------------------------------------------------------------
+// Expert-format dequantisers in the reference shape: decode the 16 values
+// selected by `il` (0..15 for 256-value blocks, 0..3 for 64-value blocks) into
+// a 4x4 register tile. Blocks are read as 32-bit words instead of byte by byte,
+// which is what made the i-quant path ~10x slower than the linear formats.
+
+static inline void dequant_iq1_s(device const uchar *blk, uint il, thread float4x4 &reg) {
+    const uint ib32 = il / 2, sel = il % 2;
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2 + 4 * ib32;
+    uint qh = as_type<uint16_t>(uchar2(blk[34 + 2 * ib32], blk[35 + 2 * ib32]));
+    float dl = d * (2.0f * (float)((qh >> 12) & 7) + 1.0f);
+    float delta = (qh & 0x8000) ? -kIQ1SDelta : kIQ1SDelta;
+    for (uint g = 0; g < 2; ++g) {
+        uint idx = (uint)qs[2 * sel + g] | (((qh >> (3 * (2 * sel + g))) & 7) << 8);
+        ulong grid = iq1s_grid[idx];
+        for (uint u = 0; u < 8; ++u) {
+            int b = (int)((grid >> (8 * u)) & 0xFF);
+            if (b >= 128) b -= 256;
+            reg[2 * g + u / 4][u % 4] = dl * ((float)b + delta);
+        }
+    }
+}
+
+static inline void dequant_iq2_xxs(device const uchar *blk, uint il, thread float4x4 &reg) {
+    const uint ib32 = il / 2, sel = il % 2;
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2 + 8 * ib32;
+    uint a0 = as_type<uint>(uchar4(qs[0], qs[1], qs[2], qs[3]));
+    uint a1 = as_type<uint>(uchar4(qs[4], qs[5], qs[6], qs[7]));
+    float dl = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+    for (uint g = 0; g < 2; ++g) {
+        ulong grid = iq2xxs_grid[(a0 >> (8 * (2 * sel + g))) & 0xFF];
+        uchar signs = ksigns_iq2xs[(a1 >> (14 * sel + 7 * g)) & 127];
+        for (uint u = 0; u < 8; ++u) {
+            float v = (float)((grid >> (8 * u)) & 0xFF) * dl;
+            reg[2 * g + u / 4][u % 4] = (signs & kmask_iq2xs[u]) ? -v : v;
+        }
+    }
+}
+
+static inline void dequant_iq2_xs(device const uchar *blk, uint il, thread float4x4 &reg) {
+    const uint ib32 = il / 2, sel = il % 2;
+    float d = f16le(blk);
+    device const ushort *q2 = (device const ushort *)(blk + 2) + 4 * ib32;
+    float dl = d * (0.5f + (float)((blk[66 + ib32] >> (4 * sel)) & 0xF)) * 0.25f;
+    for (uint g = 0; g < 2; ++g) {
+        uint q = q2[2 * sel + g];
+        ulong grid = iq2xs_grid[q & 511];
+        uchar signs = ksigns_iq2xs[q >> 9];
+        for (uint u = 0; u < 8; ++u) {
+            float v = (float)((grid >> (8 * u)) & 0xFF) * dl;
+            reg[2 * g + u / 4][u % 4] = (signs & kmask_iq2xs[u]) ? -v : v;
+        }
+    }
+}
+
+static inline void dequant_iq2_s(device const uchar *blk, uint il, thread float4x4 &reg) {
+    const uint ib32 = il / 2, sel = il % 2;
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2 + 4 * ib32 + 2 * sel;   // two grid bytes
+    device const uchar *signs = blk + 2 + 32 + 4 * ib32 + 2 * sel;
+    uint qh = (uint)blk[66 + ib32] >> (4 * sel);
+    float dl = d * (0.5f + (float)((blk[74 + ib32] >> (4 * sel)) & 0xF)) * 0.25f;
+    for (uint g = 0; g < 2; ++g) {
+        uint idx = (uint)qs[g] | ((qh << (8 - 2 * g)) & 0x300);
+        ulong grid = iq2s_grid[idx];
+        uchar sg = signs[g];
+        for (uint u = 0; u < 8; ++u) {
+            float v = (float)((grid >> (8 * u)) & 0xFF) * dl;
+            reg[2 * g + u / 4][u % 4] = (sg & kmask_iq2xs[u]) ? -v : v;
+        }
+    }
+}
+
+static inline void dequant_q2_0(device const uchar *blk, uint il, thread float4x4 &reg) {
+    // 64 values / 4 groups of 16; four bytes per group, 4 values per byte
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2 + il * 4;
+    for (uint i = 0; i < 4; ++i) {
+        uchar b = qs[i];
+        for (uint u = 0; u < 4; ++u) {
+            reg[i][u] = ((float)((b >> (2 * u)) & 3) - 1.0f) * d;
+        }
+    }
+}
+
+static inline void dequant_nvfp4(device const uchar *blk, uint il, thread float4x4 &reg) {
+    // 64 values / 4 sub-blocks of 16; il selects the sub-block
+    float d = ue4m3(blk[il]);
+    device const uchar *qs = blk + 4 + il * 8;
+    for (uint j = 0; j < 8; ++j) {
+        uchar b = qs[j];
+        reg[j / 4][j % 4] = d * (float)kvalues_fp4[b & 0xF];
+        reg[2 + j / 4][j % 4] = d * (float)kvalues_fp4[b >> 4];
+    }
+}
+
+// Row-batched experts: NR8 output rows per threadgroup, 16 values at a time.
+// grid: (n_expert_used * ceil(rows / NR8),) for the packed expert sets.
+#define MOE_GATE_UP_R16(name, DEQ, BLK_ELEMS, BLK_BYTES, GROUPS)                         \
+kernel void name(                                                                        \
+    device const uchar *blob [[buffer(0)]],                                              \
+    device const float *x [[buffer(1)]],                                                 \
+    device const int32_t *ids [[buffer(2)]],                                             \
+    device const float *scales [[buffer(3)]],                                            \
+    device float *h [[buffer(4)]],                                                       \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint tid [[thread_index_in_threadgroup]])                                            \
+{                                                                                        \
+    const uint nb = N_EMBD / BLK_ELEMS;                                                  \
+    const uint n_groups = nb * GROUPS;                                                   \
+    const uint row_blocks = (N_FF + NR8 - 1) / NR8;                                       \
+    uint e = tg / row_blocks;                                                            \
+    uint row0 = (tg % row_blocks) * NR8;                                                 \
+    if (row0 >= N_FF) return;                                                            \
+    device const uchar *eb = blob + (size_t)ids[e] * 2 * N_FF * nb * BLK_BYTES;           \
+    device const uchar *gb = eb + (size_t)row0 * nb * BLK_BYTES;                          \
+    device const uchar *ub = eb + (size_t)(N_FF + row0) * nb * BLK_BYTES;                 \
+    float accg[NR8], accu[NR8];                                                          \
+    for (uint r = 0; r < NR8; ++r) { accg[r] = 0.0f; accu[r] = 0.0f; }                   \
+    for (uint ig = tid; ig < n_groups; ig += 32) {                                       \
+        uint ib = ig / GROUPS, il = ig % GROUPS;                                         \
+        device const float *xg = x + ib * BLK_ELEMS + il * 16;                            \
+        float4 x0 = *(device const float4 *)(xg + 0);                                    \
+        float4 x1 = *(device const float4 *)(xg + 4);                                    \
+        float4 x2 = *(device const float4 *)(xg + 8);                                    \
+        float4 x3 = *(device const float4 *)(xg + 12);                                   \
+        for (uint r = 0; r < NR8; ++r) {                                                 \
+            size_t off = ((size_t)r * nb + ib) * BLK_BYTES;                              \
+            float4x4 gq, uq;                                                             \
+            DEQ(gb + off, il, gq);                                                       \
+            DEQ(ub + off, il, uq);                                                       \
+            accg[r] += dot(gq[0], x0) + dot(gq[1], x1) + dot(gq[2], x2) + dot(gq[3], x3); \
+            accu[r] += dot(uq[0], x0) + dot(uq[1], x1) + dot(uq[2], x2) + dot(uq[3], x3); \
+        }                                                                                \
+    }                                                                                    \
+    float sc = scales[ids[e]];                                                           \
+    for (uint r = 0; r < NR8; ++r) {                                                     \
+        float g = simd_sum(accg[r]);                                                     \
+        float u = simd_sum(accu[r]);                                                     \
+        if (tid == 0 && row0 + r < N_FF) h[(size_t)e * N_FF + row0 + r] = situ(sc * g, sc * u); \
+    }                                                                                    \
+}
+
+#define MOE_DOWN_R16(name, DEQ, BLK_ELEMS, BLK_BYTES, GROUPS)                            \
+kernel void name(                                                                        \
+    device const uchar *blob [[buffer(0)]],                                              \
+    device const float *h [[buffer(1)]],                                                 \
+    device const int32_t *ids [[buffer(2)]],                                             \
+    device const float *scales [[buffer(3)]],                                            \
+    device float *out [[buffer(4)]],                                                     \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint tid [[thread_index_in_threadgroup]])                                            \
+{                                                                                        \
+    const uint nb = N_FF / BLK_ELEMS;                                                    \
+    const uint n_groups = nb * GROUPS;                                                   \
+    const uint row_blocks = (N_EMBD + NR8 - 1) / NR8;                                     \
+    uint e = tg / row_blocks;                                                            \
+    uint row0 = (tg % row_blocks) * NR8;                                                 \
+    if (row0 >= N_EMBD) return;                                                          \
+    device const uchar *eb = blob + (size_t)ids[e] * N_EMBD * nb * BLK_BYTES;              \
+    device const uchar *wb = eb + (size_t)row0 * nb * BLK_BYTES;                          \
+    device const float *he = h + (size_t)e * N_FF;                                       \
+    float acc[NR8];                                                                      \
+    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;                                        \
+    for (uint ig = tid; ig < n_groups; ig += 32) {                                       \
+        uint ib = ig / GROUPS, il = ig % GROUPS;                                         \
+        device const float *xg = he + ib * BLK_ELEMS + il * 16;                           \
+        float4 x0 = *(device const float4 *)(xg + 0);                                    \
+        float4 x1 = *(device const float4 *)(xg + 4);                                    \
+        float4 x2 = *(device const float4 *)(xg + 8);                                    \
+        float4 x3 = *(device const float4 *)(xg + 12);                                   \
+        for (uint r = 0; r < NR8; ++r) {                                                 \
+            float4x4 wq;                                                                 \
+            DEQ(wb + ((size_t)r * nb + ib) * BLK_BYTES, il, wq);                          \
+            acc[r] += dot(wq[0], x0) + dot(wq[1], x1) + dot(wq[2], x2) + dot(wq[3], x3);  \
+        }                                                                                \
+    }                                                                                    \
+    float sc = scales[ids[e]];                                                           \
+    for (uint r = 0; r < NR8; ++r) {                                                     \
+        float s = simd_sum(acc[r]);                                                      \
+        if (tid == 0 && row0 + r < N_EMBD) out[(size_t)e * N_EMBD + row0 + r] = sc * s;  \
+    }                                                                                    \
+}
+
+MOE_GATE_UP_R16(ink2_gu16_iq1_s, dequant_iq1_s, 256, 50, 16)
+MOE_GATE_UP_R16(ink2_gu16_iq2_xxs, dequant_iq2_xxs, 256, 66, 16)
+MOE_GATE_UP_R16(ink2_gu16_iq2_xs, dequant_iq2_xs, 256, 74, 16)
+MOE_GATE_UP_R16(ink2_gu16_iq2_s, dequant_iq2_s, 256, 82, 16)
+MOE_DOWN_R16(ink2_dn16_q2_0, dequant_q2_0, 64, 18, 4)
+MOE_DOWN_R16(ink2_dn16_nvfp4, dequant_nvfp4, 64, 36, 4)
+
 // Row-batched experts: NR8 output rows per threadgroup, activations in
 // registers. grid: (ceil(rows / 8),) per expert.  8 experts are dispatched in
 // one grid by packing (expert, row-block) into the threadgroup index.
@@ -2430,6 +2626,16 @@ kernel void ink2_moe_reduce(
 
 // ===========================================================================
 // Greedy argmax over the logits (lowest index wins ties).  grid: (1,) x 512
+// Final-logit softcap: out = cap * tanh(x / cap)
+kernel void ink2_logit_softcap(
+    device float *logits [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    constant float &cap [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < n && cap > 0.0f) logits[i] = cap * tanh(logits[i] / cap);
+}
+
 kernel void ink2_argmax_greedy(
     device const float *logits [[buffer(0)]],
     device int32_t *out [[buffer(1)]],

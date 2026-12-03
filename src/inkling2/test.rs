@@ -324,6 +324,17 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
         all_ok &= report(&format!("embed token {token}"), N_EMBD, max_abs, max_rel, 3e-4);
     }
 
+    // the LM head storage must equal the IQ4_XS rows it was converted from
+    {
+        println!("  output format: {} rows {} in_dim {}", ggml_type_name(m.output.ty), m.output.rows, m.output.in_dim);
+        let got: Vec<f32> = unsafe { std::slice::from_raw_parts(m.output.buf.contents() as *const u16, 8) }
+            .iter().map(|&h| crate::gpu::f16_to_f32(h)).collect();
+        let head_raw = m.gguf.tensor_raw("output.weight").to_vec();
+        let row = iq4xs_row(&head_raw, 0, N_EMBD);
+        println!("  output row0[0..8] ours {:?}", &got[..6]);
+        println!("  output row0[0..8] iq4_xs {:?}", &row[..6]);
+    }
+
     // lm head rows for a known input vector
     let x = lcg_vec(N_EMBD, 555);
     write_f32(&m.scratch.final_normed, &x);
@@ -331,7 +342,8 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     let vocab = 4096usize; // first rows only (CPU reference is slow)
     let cb = metal.queue.new_command_buffer();
     let enc = metal.new_encoder(cb);
-    metal.encode_lm_head(enc, &m.output, &m.scratch.final_normed, &m.scratch.logits, vocab as u32, m.cfg.final_logit_softcapping);
+    metal.encode_matvec(enc, &m.output, &m.scratch.final_normed, 0, &m.scratch.logits);
+    metal.encode_logit_softcap(enc, &m.scratch.logits, vocab as u32, m.cfg.final_logit_softcapping);
     enc.end_encoding();
     cb.commit();
     cb.wait_until_completed();
