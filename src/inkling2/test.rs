@@ -310,7 +310,7 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     for token in [32269u32, 200001, 154554] {
         let cb = metal.queue.new_command_buffer();
         let enc = metal.new_encoder(cb);
-        metal.encode_embed(enc, token, &m.token_embd, &m.tok_norm, &m.scratch.cur);
+        metal.encode_embed(enc, token, &m.token_embd, &m.tok_norm, &m.scratch.cur, 0);
         enc.end_encoding();
         cb.commit();
         cb.wait_until_completed();
@@ -594,7 +594,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.blocks, &blocks);
         write_f32(&sc.cur, &cur);
         write_f32(&sc.msg, &queries);
-        run(&metal, &|enc| metal.encode_mix(enc, &sc.blocks, 3, &sc.cur, &sc.msg, &sc.attn_in, 3));
+        run(&metal, &|enc| metal.encode_mix(enc, &sc.blocks, 0, 3, &sc.cur, 0, &sc.msg, &sc.attn_in, 3));
         let norm = |v: &[f32]| -> Vec<f32> {
             let inv = rms_inv(v, 1e-6);
             v.iter().map(|a| a * inv).collect()
@@ -786,6 +786,83 @@ pub fn check_logits(m: &mut Inkling2GpuModel) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// C1: batched prefill must be bit-comparable with per-token prefill.
+//
+// Runs the same prefix twice, once with chunk = 1 and once with chunk = k, and
+// compares the resulting logits. Bisecting k localizes the first layer
+// application at which a chunk token leaks into another token's state.
+
+fn prefill_logits(m: &mut Inkling2GpuModel, ids: &[u32], chunk: usize) -> Vec<f32> {
+    m.chunk = chunk;
+    m.reset_state();
+    let _ = super::forward::prefill_prompt(m, ids);
+    read_f32(&m.scratch.logits, m.cfg.vocab_unpadded)
+}
+
+pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
+    println!("[C1] chunked prefill vs per-token prefill");
+    let msgs = vec![ChatMessage {
+        role: "user".to_string(),
+        content: REF_PROMPT.to_string(),
+    }];
+    let ids = encode_chat(&m.tok, &msgs, ThinkingEffort::High);
+    let reference = prefill_logits(m, &ids[..8], 1);
+    let mut ok = true;
+    for k in [2usize, 4, 8] {
+        let got = prefill_logits(m, &ids[..8], k);
+        let mut max_abs = 0.0f32;
+        let mut worst = 0usize;
+        for (i, (a, b)) in got.iter().zip(&reference).enumerate() {
+            let d = (a - b).abs();
+            if d > max_abs {
+                max_abs = d;
+                worst = i;
+            }
+        }
+        let same = max_abs < 1e-3;
+        ok &= same;
+        println!(
+            "  chunk {:2} vs 1: max logit diff {:.3e} (worst row {}) {}",
+            k,
+            max_abs,
+            worst,
+            if same { "ok" } else { "MISMATCH" }
+        );
+    }
+    // bisect: compare per-token traces of a 2-token chunk
+    {
+        m.chunk = 1;
+        m.reset_state();
+        let a0 = super::forward::forward_chunk_traced(m, &ids[..1]);
+        let a1 = super::forward::forward_chunk_traced(m, &ids[1..2]);
+        m.reset_state();
+        let b = super::forward::forward_chunk_traced(m, &ids[..2]);
+        let d0: f32 = a0[0][0].iter().zip(&b[0][0]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        println!("  token 0 after app 0: max diff {d0:.3e}");
+        let mut first = None;
+        for app in 0..a1[0].len().min(b[1].len()) {
+            let d: f32 = a1[0][app]
+                .iter()
+                .zip(&b[1][app])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
+            if d > 1e-4 && first.is_none() {
+                first = Some((app, d));
+            }
+        }
+        match first {
+            None => println!("  token 1 trace matches per-token prefill"),
+            Some((app, d)) => {
+                println!("  token 1 first differs after application {app} (max {d:.3e})");
+                ok = false;
+            }
+        }
+    }
+    m.chunk = super::forward::CHUNK;
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // B: tokenizer vs llama-tokenize
 
 pub fn check_tokenizer(m: &Inkling2GpuModel) -> bool {
@@ -908,20 +985,22 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a2 = check_experts(m);
     let a3 = check_embed_and_head(m);
     let a4 = check_elementwise(m);
+    let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} embed/head {} glue {} logits {} tokenizer {} forward {}",
+        "\nsummary: matvec {} experts {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
         pass(a1),
         pass(a2),
         pass(a3),
         pass(a4),
+        pass(c1),
         pass(c0),
         pass(b),
         pass(c)
     );
-    a1 && a2 && a3 && a4 && b && c
+    a1 && a2 && a3 && a4 && c1 && b && c
 }
 
 fn pass(ok: bool) -> &'static str {

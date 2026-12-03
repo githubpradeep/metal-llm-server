@@ -429,11 +429,12 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
 - Context quality past the model’s trained window may drop even if
   `LLAMA_CTX_SIZE` allows larger KV.
 - Decode tok/s falls as context grows; short-context benches overstate long chat.
-- **Inkling 2 Mini**: one GGUF flavour (UD-IQ2_XXS) and a serial serve path;
-  prompt prefill currently runs token-by-token (~6–7 tok/s on an M1 Pro, the
-  same as decode) rather than batched, so long prompts are slow. Its decode is
-  ~6.4 tok/s versus ~14 tok/s for llama.cpp on the same machine — correctness
-  (see `--inkling2-test`) comes first, speed is the next piece of work.
+- **Inkling 2 Mini**: one GGUF flavour (UD-IQ2_XXS) and a serial serve path.
+  On an M1 Pro it decodes at ~9 tok/s and prefills at ~11 tok/s against
+  llama.cpp's ~14 / ~33 on the same GGUF. Prefill is batched (8 tokens per
+  chunk), but the routed experts are instruction-bound rather than
+  bandwidth-bound, so batching alone only buys ~9%; closing the rest needs a
+  grouped expert GEMM. Correctness is checked by `--inkling2-test`.
 
 ---
 

@@ -312,12 +312,13 @@ impl InkMetal {
         embd: &GpuW,
         tok_norm: &Buffer,
         out: &Buffer,
+        out_off: u64,
     ) {
                 enc.set_compute_pipeline_state(&self.embed_iq4xs);
         enc.set_bytes(0, 4, &token as *const u32 as *const _);
         enc.set_buffer(1, Some(&embd.buf), 0);
         enc.set_buffer(2, Some(tok_norm), 0);
-        enc.set_buffer(3, Some(out), 0);
+        enc.set_buffer(3, Some(out), out_off);
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
@@ -541,16 +542,18 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         blocks: &Buffer,
+        blocks_off: u64,
         n_blocks: u32,
         cur: &Buffer,
+        cur_off: u64,
         queries: &Buffer,
         out: &Buffer,
         nq: u32,
     ) {
                 enc.set_compute_pipeline_state(&self.mix);
-        enc.set_buffer(0, Some(blocks), 0);
+        enc.set_buffer(0, Some(blocks), blocks_off);
         enc.set_bytes(1, 4, &n_blocks as *const u32 as *const _);
-        enc.set_buffer(2, Some(cur), 0);
+        enc.set_buffer(2, Some(cur), cur_off);
         enc.set_buffer(3, Some(queries), 0);
         enc.set_buffer(4, Some(out), 0);
         let tg = MTLSize {
@@ -707,10 +710,26 @@ impl InkMetal {
     }
 
     pub fn encode_add(&self, enc: &ComputeCommandEncoderRef, a: &Buffer, b: &Buffer, out: &Buffer, n: u32) {
-                enc.set_compute_pipeline_state(&self.add);
-        enc.set_buffer(0, Some(a), 0);
-        enc.set_buffer(1, Some(b), 0);
-        enc.set_buffer(2, Some(out), 0);
+        self.encode_add_at(enc, a, 0, b, 0, out, 0, n)
+    }
+
+    /// `encode_add` with byte offsets into a, b and out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_add_at(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        a: &Buffer,
+        a_off: u64,
+        b: &Buffer,
+        b_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.add);
+        enc.set_buffer(0, Some(a), a_off);
+        enc.set_buffer(1, Some(b), b_off);
+        enc.set_buffer(2, Some(out), out_off);
         enc.set_bytes(3, 4, &n as *const u32 as *const _);
         let tg = MTLSize {
             width: (n as u64 + 255) / 256,

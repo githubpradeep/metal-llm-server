@@ -75,7 +75,14 @@ pub struct InkSlotKv {
 
 /// Per-token scratch buffers (all f32 unless noted).
 pub struct InkScratch {
-    pub cur: Buffer,            // 2304 residual stream
+    /// Per-chunk-token residual streams, block-residual lists, prelude copies
+    /// and loop-message banks (see `forward::CHUNK`). One slice per token.
+    pub cur_chunk: Buffer,      // [CHUNK][2304]
+    pub blocks_chunk: Buffer,   // [CHUNK][4][2304]
+    pub prelude_chunk: Buffer,  // [CHUNK][2304]
+    pub bank_chunk: Buffer,     // [CHUNK][2304]
+    pub bank_out_chunk: Buffer, // [CHUNK][2304]
+    pub cur: Buffer,            // 2304 residual stream (single-token scratch)
     pub inp_sa: Buffer,         // 2304 layer input snapshot
     pub blocks: Buffer,         // [4][2304] block-start inputs
     pub prelude_out: Buffer,    // 2304
@@ -121,6 +128,11 @@ impl InkScratch {
     fn new(metal: &InkMetal, vocab: usize) -> Self {
         let f = |n: usize| metal.new_buffer_f32(n);
         Self {
+            cur_chunk: f(super::forward::CHUNK * 2304),
+            blocks_chunk: f(super::forward::CHUNK * 4 * 2304),
+            prelude_chunk: f(super::forward::CHUNK * 2304),
+            bank_chunk: f(super::forward::CHUNK * 2304),
+            bank_out_chunk: f(super::forward::CHUNK * 2304),
             cur: f(2304),
             inp_sa: f(2304),
             blocks: f(4 * 2304),
@@ -184,13 +196,15 @@ pub struct Inkling2GpuModel {
     pub scratch: InkScratch,
     pub out_token_buf: Buffer, // i32[1]
     pub pos: u32,
-    /// Host-side block-residual count (grows to 4 by the final block).
-    pub n_blocks: u32,
+    /// Host-side block-residual count per chunk token (grows to 4).
+    pub n_blocks_chunk: [u32; 32],
     /// Profiling knobs (INK2_ABLATE=attn,moe): drop a phase to time the rest.
     pub ablate_attn: bool,
     pub ablate_moe: bool,
     pub ablate_proj: bool,
     pub ablate_ffn: bool,
+    /// prefill chunk size (INK2_CHUNK, capped at forward::CHUNK); 1 = per-token
+    pub chunk: usize,
 }
 
 impl Inkling2GpuModel {
@@ -367,6 +381,7 @@ impl Inkling2GpuModel {
         let ablate_moe = ablate.contains("moe");
         let ablate_proj = ablate.contains("proj");
         let ablate_ffn = ablate.contains("ffn");
+        let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
 
         Ok(Self {
             gguf,
@@ -384,11 +399,12 @@ impl Inkling2GpuModel {
             scratch,
             out_token_buf,
             pos: 0,
-            n_blocks: 0,
+            n_blocks_chunk: [0; 32],
             ablate_attn,
             ablate_moe,
             ablate_proj,
             ablate_ffn,
+            chunk,
         })
     }
 
@@ -403,6 +419,6 @@ impl Inkling2GpuModel {
             }
         }
         self.pos = 0;
-        self.n_blocks = 0;
+        self.n_blocks_chunk = [0; 32];
     }
 }

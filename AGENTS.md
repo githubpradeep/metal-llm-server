@@ -532,3 +532,32 @@ Next levers, in order:
    before the per-token attention; (b) real grouped GEMM with GPU-side
    expert→token bucketing (indirect dispatch), ~S× weight reuse, much larger.
 3. Fuse q/k/v into one matvec (needs a stacked weight copy at load).
+
+### E28. Batched prefill (layer-outer / token-inner chunking)
+
+`forward_chunk` advances a chunk of tokens one layer application at a time, so a
+layer's dense (~21 MB) and expert (~14 MB) weights are touched once per chunk
+instead of once per token. Each chunk token gets its own residual, block list,
+prelude copy and message bank; K/V and the per-slot conv state still evolve in
+token order, so the result is bit-identical to per-token prefill
+(`[C1]` in `--inkling2-test`: logit diff 0.000e0 for chunk 2/4/8).
+
+What it bought, 160-token prompt, chunk 1 -> 8: **10.0 -> 10.85 tok/s (+9%)**.
+Chunk 16 is no better. That is far from llama.cpp's 33 tok/s, and the reason is
+the one E27 already pointed at: the expert kernels are instruction-bound (grid
+lookups, per-value sign tests), so caching weights in the SLC does not help.
+Batching only pays when the *dequantization* is shared across tokens, i.e. a
+grouped GEMM.
+
+Bug this caught (worth remembering): `encode_add_at` ignored its `out_off` and
+always wrote offset 0, so a chunk token's FFN residual landed in token 0's
+stream. Symptom was subtle — token 0 bit-identical, token 1 wrong from the very
+first layer, and every intermediate buffer (q/k/attn/post-conv/ffn-conv) equal;
+only the residual differed. The `[C1]` trace plus the per-buffer detail capture
+pinned it in one step.
+
+Next for prefill (design 2, the real win): chunk ~64 tokens, read the router
+ids back per layer (48 small readbacks per chunk), bucket tokens by expert, and
+dispatch one gate_up/down per distinct expert with the dequantized weight chunk
+dotted against every token in that bucket. Expect experts 60 ms -> ~25-30 ms
+per token, i.e. prefill 11 -> ~17 tok/s. Nothing in decode changes.
