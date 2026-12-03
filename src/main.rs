@@ -15,6 +15,7 @@ mod gemma4_gpu_model;
 mod gemma4_moe;
 mod gemma4_mtp;
 mod deepseek4;
+mod inkling2;
 mod model_api;
 mod decode_fused;
 mod speculative;
@@ -267,6 +268,153 @@ fn main() {
                 }
             }
         }
+        return;
+    }
+
+    // Inkling-2-Mini flags must run before the generic --gpu Gemma path.
+    if args.iter().any(|a| a == "--inkling2-inspect") {
+        let g = gguf::Gguf::open(&model_dir);
+        let cfg = inkling2::Inkling2Config::from_gguf(&g).expect("inkling2_loop config");
+        println!("arch: inkling2_loop  device model {}", cfg.n_embd);
+        println!(
+            "layers {} (slots {})  loop [{},{}) x{}  gate_rank {}",
+            cfg.n_layer, cfg.n_slots, cfg.loop_start, cfg.loop_end, cfg.loop_count, cfg.loop_gate_rank
+        );
+        println!(
+            "heads {}/{} hd {}  experts {} top-{} ff {}  swa {}  rel {}x{}",
+            cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.n_expert, cfg.n_expert_used,
+            cfg.n_ff_exp, cfg.n_swa, cfg.n_relative, cfg.n_relative_extent
+        );
+        println!(
+            "vocab {} (padded {})  l_cache {}  conv channels {}  softcap {}",
+            cfg.vocab_unpadded, cfg.vocab_padded, cfg.l_cache, cfg.n_conv_channels,
+            cfg.final_logit_softcapping
+        );
+        println!("full-attn layers: {:?}", (0..cfg.n_layer).filter(|&i| !cfg.is_swa_layer[i]).collect::<Vec<_>>());
+        let mut fmt_hist = std::collections::BTreeMap::new();
+        for (name, t) in &g.tensors {
+            *fmt_hist.entry(gguf::ggml_type_name(t.ggml_type)).or_insert(0usize) += 1;
+            let _ = name;
+        }
+        println!("tensor formats: {:?}", fmt_hist);
+        // verify every tensor's block layout parses
+        for (name, t) in &g.tensors {
+            let (blk_elems, blk_bytes) = gguf::block_spec(t.ggml_type);
+            assert_eq!(
+                t.dims.first().copied().unwrap_or(1) % blk_elems as u64,
+                0,
+                "{name}: ne0 not divisible by block"
+            );
+            let _ = blk_bytes;
+        }
+        let metal = inkling2::metal_ctx::InkMetal::new();
+        println!("inkling2 Metal library OK (device {})", metal.device.name());
+        println!("model: {} tensors, total bytes ~{} MiB in mmap",
+            g.tensors.len(),
+            g.tensors.values().map(|t| t.num_elements() as u64 * gguf::block_spec(t.ggml_type).1 as u64 / gguf::block_spec(t.ggml_type).0 as u64).sum::<u64>() / (1024*1024));
+        return;
+    }
+    // Crosscheck every Inkling-2 kernel and the whole forward against
+    // independent references (CPU dequant on real tensors, and token/greedy
+    // data produced by llama.cpp for the same GGUF).
+    if args.iter().any(|a| a == "--inkling2-test") {
+        let ctx_len: usize = args
+            .iter()
+            .position(|a| a == "--ctx")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2048);
+        let n_gen: usize = args
+            .iter()
+            .position(|a| a == "-n")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let mut model = inkling2::Inkling2GpuModel::load(&model_dir, ctx_len)
+            .unwrap_or_else(|e| panic!("inkling2 load failed: {e}"));
+        let ok = inkling2::test::run_all(&mut model, n_gen);
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--inkling2-gen") {
+        let n_new: usize = args
+            .iter()
+            .position(|a| a == "-n")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(48);
+        let prompt = args
+            .iter()
+            .position(|a| a == "-p")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "Write a Python function that checks whether a string is a palindrome.".to_string());
+        let ctx_len: usize = args
+            .iter()
+            .position(|a| a == "--ctx")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let t0 = Instant::now();
+        let mut model = inkling2::Inkling2GpuModel::load(&model_dir, ctx_len)
+            .unwrap_or_else(|e| panic!("inkling2 load failed: {e}"));
+        println!("loaded in {:.1}s (ctx {})", t0.elapsed().as_secs_f32(), ctx_len);
+        let msgs = vec![inkling2::ChatMessage {
+            role: "user".to_string(),
+            content: prompt.clone(),
+        }];
+        let ids = inkling2::encode_chat(&model.tok, &msgs, inkling2::ThinkingEffort::High);
+        println!("prompt tokens ({}): {:?}", ids.len(), ids);
+        let t1 = Instant::now();
+        let mut next = inkling2::forward::prefill_prompt(&mut model, &ids);
+        let prefill_s = t1.elapsed().as_secs_f32();
+        println!("prefill {} tokens in {:.2}s ({:.1} tok/s)", ids.len(), prefill_s, ids.len() as f32 / prefill_s);
+        let tok = model.tok.clone();
+        let mut out = String::new();
+        let t2 = Instant::now();
+        let mut n_out = 0usize;
+        for _ in 0..n_new {
+            if inkling2::is_stop_token(next) {
+                break;
+            }
+            // structural tokens (message/content markers) frame the turn; the
+            // model emits them itself and they are not part of the text
+            if !inkling2::is_structural_token(next) {
+                let piece = tok.decode(&[next], false).unwrap_or_default();
+                print!("{}", piece);
+                io::stdout().flush().ok();
+                out.push_str(&piece);
+            }
+            n_out += 1;
+            next = inkling2::forward::forward_token(&mut model, next, true);
+        }
+        let gen_s = t2.elapsed().as_secs_f32();
+        println!(
+            "\n--- {} tokens in {:.2}s ({:.2} tok/s) ---",
+            n_out,
+            gen_s,
+            n_out as f32 / gen_s
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--inkling2-serve") {
+        let port: u16 = args
+            .iter()
+            .position(|a| a == "--port")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8080);
+        let ctx_len: usize = args
+            .iter()
+            .position(|a| a == "--ctx")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(inkling2::serve::run_inkling2_server(&model_dir, port, ctx_len))
+            .unwrap_or_else(|e| panic!("inkling2 serve failed: {e}"));
         return;
     }
 

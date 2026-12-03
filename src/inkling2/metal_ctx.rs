@@ -1,0 +1,766 @@
+//! Separate Metal library for the Inkling-2 decode kernels (compiled on
+//! demand from `src/shaders/inkling2.metal`, mirroring the dsv4 context).
+
+use metal::*;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::gguf::ggml_type;
+
+/// A GPU-resident weight matrix with its ggml quant format.
+#[derive(Clone)]
+pub struct GpuW {
+    pub buf: Buffer,
+    pub ty: u32,
+    /// ne1: number of output rows.
+    pub rows: usize,
+    /// ne0: input dim (elements per row).
+    pub in_dim: usize,
+}
+
+pub struct InkMetal {
+    pub device: Device,
+    pub queue: CommandQueue,
+    pub embed_iq4xs: ComputePipelineState,
+    pub matvec_f32: ComputePipelineState,
+    pub matvec_bf16: ComputePipelineState,
+    pub matvec_q8_0: ComputePipelineState,
+    pub matvec_q4_k: ComputePipelineState,
+    pub matvec_q5_k: ComputePipelineState,
+    pub matvec_q6_k: ComputePipelineState,
+    pub matvec_iq3_xxs: ComputePipelineState,
+    pub lm_head_iq4xs: ComputePipelineState,
+    pub rms_norm: ComputePipelineState,
+    pub rms_norm_v: ComputePipelineState,
+    pub q_clip: ComputePipelineState,
+    pub k_clip: ComputePipelineState,
+    pub r_clip: ComputePipelineState,
+    pub conv_apply: ComputePipelineState,
+    pub kv_append: ComputePipelineState,
+    pub table_build: ComputePipelineState,
+    pub attn_decode: ComputePipelineState,
+    pub mix: ComputePipelineState,
+    pub control: ComputePipelineState,
+    pub router_topk: ComputePipelineState,
+    pub moe_gate_up_iq1_s: ComputePipelineState,
+    pub moe_gate_up_iq2_xxs: ComputePipelineState,
+    pub moe_gate_up_iq2_xs: ComputePipelineState,
+    pub moe_gate_up_iq2_s: ComputePipelineState,
+    pub moe_down_q2_0: ComputePipelineState,
+    pub moe_down_nvfp4: ComputePipelineState,
+    pub moe_reduce: ComputePipelineState,
+    pub argmax: ComputePipelineState,
+    pub add: ComputePipelineState,
+    pub copy: ComputePipelineState,
+    pub zero: ComputePipelineState,
+    pub sigmoid_mul: ComputePipelineState,
+    /// Small zero buffer bound when a conv has no dynamic taps.
+    pub dummy_dyn: Buffer,
+    /// 128 x 1.0 fallback for layers without per-expert `.scale` tensors.
+    pub ones_128: Buffer,
+}
+
+impl InkMetal {
+    pub fn new() -> Arc<Self> {
+        let device = Device::system_default().expect("No Metal GPU");
+        let queue = device.new_command_queue();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let src = std::fs::read_to_string(root.join("inkling2.metal")).unwrap_or_else(|e| {
+            panic!("Failed to read inkling2.metal: {}", e);
+        });
+        let options = CompileOptions::new();
+        // exact exp/tanh/division: the model was validated against llama.cpp's
+        // precise kernels, and a fast-math approximation would blur parity.
+        options.set_fast_math_enabled(false);
+        let library = device
+            .new_library_with_source(&src, &options)
+            .unwrap_or_else(|e| panic!("Failed to compile inkling2 Metal shaders: {e}"));
+        let get = |name: &str| -> ComputePipelineState {
+            let func = library
+                .get_function(name, None)
+                .unwrap_or_else(|e| panic!("Missing Metal fn '{name}': {e:?}"));
+            device
+                .new_compute_pipeline_state_with_function(&func)
+                .unwrap_or_else(|e| panic!("Pipeline '{name}': {e:?}"))
+        };
+        let dummy_dyn = device.new_buffer(128, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            std::ptr::write_bytes(dummy_dyn.contents() as *mut u8, 0, 128);
+        }
+        let ones_128 = device.new_buffer(128 * 4, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = ones_128.contents() as *mut f32;
+            for i in 0..128 {
+                *p.add(i) = 1.0;
+            }
+        }
+        // Hoist every pipeline before moving `device` into the struct.
+        let p_embed = get("ink2_embed_iq4xs");
+        let p_mv_f32 = get("ink2_matvec_f32");
+        let p_mv_bf16 = get("ink2_matvec_bf16");
+        let p_mv_q8_0 = get("ink2_matvec_q8_0");
+        let p_mv_q4_k = get("ink2_matvec_q4_k");
+        let p_mv_q5_k = get("ink2_matvec_q5_k");
+        let p_mv_q6_k = get("ink2_matvec_q6_k");
+        let p_mv_iq3xxs = get("ink2_matvec_iq3_xxs");
+        let p_lm_head = get("ink2_lm_head_iq4xs");
+        let p_rms_norm = get("ink2_rms_norm");
+        let p_rms_norm_v = get("ink2_rms_norm_v");
+        let p_q_clip = get("ink2_q_clip");
+        let p_k_clip = get("ink2_k_clip");
+        let p_r_clip = get("ink2_r_clip");
+        let p_conv = get("ink2_conv_apply");
+        let p_kv_append = get("ink2_kv_append_f16");
+        let p_table = get("ink2_table_build");
+        let p_attn = get("ink2_attn_decode");
+        let p_mix = get("ink2_mix");
+        let p_control = get("ink2_control");
+        let p_router = get("ink2_router_topk");
+        let p_gu_iq1_s = get("ink2_moe_gate_up_situ_iq1_s");
+        let p_gu_iq2_xxs = get("ink2_moe_gate_up_situ_iq2_xxs");
+        let p_gu_iq2_xs = get("ink2_moe_gate_up_situ_iq2_xs");
+        let p_gu_iq2_s = get("ink2_moe_gate_up_situ_iq2_s");
+        let p_dn_q2_0 = get("ink2_moe_down_q2_0");
+        let p_dn_nvfp4 = get("ink2_moe_down_nvfp4");
+        let p_moe_reduce = get("ink2_moe_reduce");
+        let p_argmax = get("ink2_argmax_greedy");
+        let p_add = get("ink2_add");
+        let p_copy = get("ink2_copy");
+        let p_zero = get("ink2_zero");
+        let p_sig_mul = get("ink2_sigmoid_mul");
+        Arc::new(Self {
+            device,
+            queue,
+            embed_iq4xs: p_embed,
+            matvec_f32: p_mv_f32,
+            matvec_bf16: p_mv_bf16,
+            matvec_q8_0: p_mv_q8_0,
+            matvec_q4_k: p_mv_q4_k,
+            matvec_q5_k: p_mv_q5_k,
+            matvec_q6_k: p_mv_q6_k,
+            matvec_iq3_xxs: p_mv_iq3xxs,
+            lm_head_iq4xs: p_lm_head,
+            rms_norm: p_rms_norm,
+            rms_norm_v: p_rms_norm_v,
+            q_clip: p_q_clip,
+            k_clip: p_k_clip,
+            r_clip: p_r_clip,
+            conv_apply: p_conv,
+            kv_append: p_kv_append,
+            table_build: p_table,
+            attn_decode: p_attn,
+            mix: p_mix,
+            control: p_control,
+            router_topk: p_router,
+            moe_gate_up_iq1_s: p_gu_iq1_s,
+            moe_gate_up_iq2_xxs: p_gu_iq2_xxs,
+            moe_gate_up_iq2_xs: p_gu_iq2_xs,
+            moe_gate_up_iq2_s: p_gu_iq2_s,
+            moe_down_q2_0: p_dn_q2_0,
+            moe_down_nvfp4: p_dn_nvfp4,
+            moe_reduce: p_moe_reduce,
+            argmax: p_argmax,
+            add: p_add,
+            copy: p_copy,
+            zero: p_zero,
+            sigmoid_mul: p_sig_mul,
+            dummy_dyn,
+            ones_128,
+        })
+    }
+
+    /// Zero-copy Metal buffer over mmap'd GGUF bytes (falls back to a copy when
+    /// the slice is not 16-byte aligned).
+    pub fn buffer_from_slice_no_copy(&self, data: &[u8]) -> Buffer {
+        if !data.is_empty() && (data.as_ptr() as usize) % 16 == 0 {
+            self.device.new_buffer_with_bytes_no_copy(
+                data.as_ptr() as *const _,
+                data.len() as u64,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        } else {
+            self.device.new_buffer_with_data(
+                data.as_ptr() as *const _,
+                data.len() as u64,
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+    }
+
+    pub fn new_buffer_f32(&self, len: usize) -> Buffer {
+        let buf = self
+            .device
+            .new_buffer((len * 4) as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            std::ptr::write_bytes(buf.contents() as *mut u8, 0, len * 4);
+        }
+        buf
+    }
+
+    pub fn new_buffer_f16(&self, len: usize) -> Buffer {
+        let buf = self
+            .device
+            .new_buffer((len * 2) as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            std::ptr::write_bytes(buf.contents() as *mut u8, 0, len * 2);
+        }
+        buf
+    }
+
+    // ---------------------------------------------------------------------
+    // encode helpers
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_matvec(
+        &self,
+        cb: &CommandBufferRef,
+        w: &GpuW,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        let pipe = match w.ty {
+            ggml_type::F32 => &self.matvec_f32,
+            ggml_type::BF16 => &self.matvec_bf16,
+            ggml_type::Q8_0 => &self.matvec_q8_0,
+            ggml_type::Q4_K => &self.matvec_q4_k,
+            ggml_type::Q5_K => &self.matvec_q5_k,
+            ggml_type::Q6_K => &self.matvec_q6_k,
+            ggml_type::IQ3_XXS => &self.matvec_iq3_xxs,
+            other => panic!("ink2 matvec: unsupported weight type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&w.buf), 0);
+        enc.set_buffer(1, Some(x), x_off);
+        enc.set_buffer(2, Some(y), 0);
+        let in_dim = w.in_dim as u32;
+        enc.set_bytes(3, 4, &in_dim as *const u32 as *const _);
+        let tg = MTLSize {
+            width: w.rows as u64,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_embed(
+        &self,
+        cb: &CommandBufferRef,
+        token: u32,
+        embd: &GpuW,
+        tok_norm: &Buffer,
+        out: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.embed_iq4xs);
+        enc.set_bytes(0, 4, &token as *const u32 as *const _);
+        enc.set_buffer(1, Some(&embd.buf), 0);
+        enc.set_buffer(2, Some(tok_norm), 0);
+        enc.set_buffer(3, Some(out), 0);
+        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lm_head(
+        &self,
+        cb: &CommandBufferRef,
+        w: &GpuW,
+        x: &Buffer,
+        logits: &Buffer,
+        vocab_used: u32,
+        softcap: f32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.lm_head_iq4xs);
+        enc.set_buffer(0, Some(&w.buf), 0);
+        enc.set_buffer(1, Some(x), 0);
+        enc.set_buffer(2, Some(logits), 0);
+        enc.set_bytes(3, 4, &vocab_used as *const u32 as *const _);
+        enc.set_bytes(4, 4, &softcap as *const f32 as *const _);
+        let tg = MTLSize {
+            width: w.rows as u64,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_rms_norm(
+        &self,
+        cb: &CommandBufferRef,
+        x: &Buffer,
+        x_off: u64,
+        wgt: &Buffer,
+        out: &Buffer,
+        n: u32,
+        eps: f32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.rms_norm);
+        enc.set_buffer(0, Some(x), x_off);
+        enc.set_buffer(1, Some(wgt), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &eps as *const f32 as *const _);
+        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_rms_norm_v(&self, cb: &CommandBufferRef, v: &Buffer, out: &Buffer, eps: f32) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.rms_norm_v);
+        enc.set_buffer(0, Some(v), 0);
+        enc.set_buffer(1, Some(out), 0);
+        enc.set_bytes(2, 4, &eps as *const f32 as *const _);
+        let tg = MTLSize { width: 8, height: 1, depth: 1 };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_q_clip(
+        &self,
+        cb: &CommandBufferRef,
+        q: &Buffer,
+        qc: &Buffer,
+        tau: f32,
+        out: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.q_clip);
+        enc.set_buffer(0, Some(q), 0);
+        enc.set_buffer(1, Some(qc), 0);
+        enc.set_bytes(2, 4, &tau as *const f32 as *const _);
+        enc.set_buffer(3, Some(out), 0);
+        let tg = MTLSize { width: 24, height: 1, depth: 1 };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_k_clip(&self, cb: &CommandBufferRef, k: &Buffer, out: &Buffer) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.k_clip);
+        enc.set_buffer(0, Some(k), 0);
+        enc.set_buffer(1, Some(out), 0);
+        let tg = MTLSize { width: 8, height: 1, depth: 1 };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_r_clip(
+        &self,
+        cb: &CommandBufferRef,
+        r: &Buffer,
+        rc: &Buffer,
+        tau: f32,
+        out: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.r_clip);
+        enc.set_buffer(0, Some(r), 0);
+        enc.set_buffer(1, Some(rc), 0);
+        enc.set_bytes(2, 4, &tau as *const f32 as *const _);
+        enc.set_buffer(3, Some(out), 0);
+        let tg = MTLSize { width: 24, height: 1, depth: 1 };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    /// Short conv + state update. `n_heads > 0` adds the dynamic per-head taps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_conv(
+        &self,
+        cb: &CommandBufferRef,
+        x: &Buffer,
+        wc: &Buffer,
+        dyn_taps: Option<(&Buffer, usize)>,
+        state: &Buffer,
+        out: &Buffer,
+        ch: usize,
+        ch_offset: usize,
+        out_scale: f32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.conv_apply);
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(wc), 0);
+        let (dyn_buf, n_heads) = match dyn_taps {
+            Some((b, nh)) => (b, nh),
+            None => (&self.dummy_dyn, 0usize),
+        };
+        enc.set_buffer(2, Some(dyn_buf), 0);
+        enc.set_buffer(3, Some(state), 0);
+        enc.set_buffer(4, Some(out), 0);
+        let ch32 = ch as u32;
+        let off32 = ch_offset as u32;
+        let nh32 = n_heads as u32;
+        enc.set_bytes(5, 4, &ch32 as *const u32 as *const _);
+        enc.set_bytes(6, 4, &off32 as *const u32 as *const _);
+        enc.set_bytes(7, 4, &nh32 as *const u32 as *const _);
+        enc.set_bytes(8, 4, &out_scale as *const f32 as *const _);
+        let tg = MTLSize {
+            width: (ch as u64 + 31) / 32,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_kv_append(
+        &self,
+        cb: &CommandBufferRef,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        pos: u32,
+        cap: u32,
+        use_ring: bool,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.kv_append);
+        enc.set_buffer(0, Some(k_cache), 0);
+        enc.set_buffer(1, Some(v_cache), 0);
+        enc.set_buffer(2, Some(k), 0);
+        enc.set_buffer(3, Some(v), 0);
+        let u = use_ring as u32;
+        enc.set_bytes(4, 4, &pos as *const u32 as *const _);
+        enc.set_bytes(5, 4, &cap as *const u32 as *const _);
+        enc.set_bytes(6, 4, &u as *const u32 as *const _);
+        let tg = MTLSize { width: 8, height: 1, depth: 1 };
+        let th = MTLSize { width: 128, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_table_build(
+        &self,
+        cb: &CommandBufferRef,
+        rel_bias: &Buffer,
+        r: &Buffer,
+        sinks: &Buffer,
+        table: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.table_build);
+        enc.set_buffer(0, Some(rel_bias), 0);
+        enc.set_buffer(1, Some(r), 0);
+        enc.set_buffer(2, Some(sinks), 0);
+        enc.set_buffer(3, Some(table), 0);
+        let tg = MTLSize { width: 24, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_attn(
+        &self,
+        cb: &CommandBufferRef,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        table: &Buffer,
+        out: &Buffer,
+        pos: u32,
+        cap: u32,
+        window: u32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.attn_decode);
+        enc.set_buffer(0, Some(q), 0);
+        enc.set_buffer(1, Some(k_cache), 0);
+        enc.set_buffer(2, Some(v_cache), 0);
+        enc.set_buffer(3, Some(table), 0);
+        enc.set_buffer(4, Some(out), 0);
+        let cap32 = cap;
+        enc.set_bytes(5, 4, &pos as *const u32 as *const _);
+        enc.set_bytes(6, 4, &cap32 as *const u32 as *const _);
+        enc.set_bytes(7, 4, &window as *const u32 as *const _);
+        let tg = MTLSize { width: 24, height: 1, depth: 1 };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mix(
+        &self,
+        cb: &CommandBufferRef,
+        blocks: &Buffer,
+        n_blocks: u32,
+        cur: &Buffer,
+        queries: &Buffer,
+        out: &Buffer,
+        nq: u32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.mix);
+        enc.set_buffer(0, Some(blocks), 0);
+        enc.set_bytes(1, 4, &n_blocks as *const u32 as *const _);
+        enc.set_buffer(2, Some(cur), 0);
+        enc.set_buffer(3, Some(queries), 0);
+        enc.set_buffer(4, Some(out), 0);
+        let tg = MTLSize {
+            width: nq as u64,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_control(
+        &self,
+        cb: &CommandBufferRef,
+        cur: &Buffer,
+        cur_off: u64,
+        msg: &Buffer,
+        msg_off: u64,
+        down: &Buffer,
+        gain: &Buffer,
+        forget: &Buffer,
+        out: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.control);
+        enc.set_buffer(0, Some(cur), cur_off);
+        enc.set_buffer(1, Some(msg), msg_off);
+        enc.set_buffer(2, Some(down), 0);
+        enc.set_buffer(3, Some(gain), 0);
+        enc.set_buffer(4, Some(forget), 0);
+        enc.set_buffer(5, Some(out), 0);
+        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_router(
+        &self,
+        cb: &CommandBufferRef,
+        x: &Buffer,
+        gate_w: &Buffer,
+        bias: &Buffer,
+        ids: &Buffer,
+        wts: &Buffer,
+        w_scale: f32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.router_topk);
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(gate_w), 0);
+        enc.set_buffer(2, Some(bias), 0);
+        enc.set_buffer(3, Some(ids), 0);
+        enc.set_buffer(4, Some(wts), 0);
+        enc.set_bytes(5, 4, &w_scale as *const f32 as *const _);
+        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let th = MTLSize { width: 128, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    /// Expert gate∥up with fused SiTU. `gate_up.ty` picks the kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_gate_up(
+        &self,
+        cb: &CommandBufferRef,
+        gate_up: &GpuW,
+        x: &Buffer,
+        ids: &Buffer,
+        scales: &Buffer,
+        h: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        let pipe = match gate_up.ty {
+            ggml_type::IQ1_S => &self.moe_gate_up_iq1_s,
+            ggml_type::IQ2_XXS => &self.moe_gate_up_iq2_xxs,
+            ggml_type::IQ2_XS => &self.moe_gate_up_iq2_xs,
+            ggml_type::IQ2_S => &self.moe_gate_up_iq2_s,
+            other => panic!("ink2 moe gate_up: unsupported type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&gate_up.buf), 0);
+        enc.set_buffer(1, Some(x), 0);
+        enc.set_buffer(2, Some(ids), 0);
+        enc.set_buffer(3, Some(scales), 0);
+        enc.set_buffer(4, Some(h), 0);
+        let tg = MTLSize {
+            width: 8 * 1152u64,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_down(
+        &self,
+        cb: &CommandBufferRef,
+        down: &GpuW,
+        h: &Buffer,
+        ids: &Buffer,
+        scales: &Buffer,
+        out: &Buffer,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        let pipe = match down.ty {
+            ggml_type::Q2_0 => &self.moe_down_q2_0,
+            ggml_type::NVFP4 => &self.moe_down_nvfp4,
+            other => panic!("ink2 moe down: unsupported type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&down.buf), 0);
+        enc.set_buffer(1, Some(h), 0);
+        enc.set_buffer(2, Some(ids), 0);
+        enc.set_buffer(3, Some(scales), 0);
+        enc.set_buffer(4, Some(out), 0);
+        let tg = MTLSize {
+            width: 8 * 2304u64,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_moe_reduce(
+        &self,
+        cb: &CommandBufferRef,
+        per_expert: &Buffer,
+        wts: &Buffer,
+        out: &Buffer,
+        n: u32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.moe_reduce);
+        enc.set_buffer(0, Some(per_expert), 0);
+        enc.set_buffer(1, Some(wts), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (n as u64 + 255) / 256,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_argmax(&self, cb: &CommandBufferRef, logits: &Buffer, out: &Buffer, n: u32) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.argmax);
+        enc.set_buffer(0, Some(logits), 0);
+        enc.set_buffer(1, Some(out), 0);
+        enc.set_bytes(2, 4, &n as *const u32 as *const _);
+        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let th = MTLSize { width: 512, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_add(&self, cb: &CommandBufferRef, a: &Buffer, b: &Buffer, out: &Buffer, n: u32) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.add);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_buffer(1, Some(b), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (n as u64 + 255) / 256,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_copy(
+        &self,
+        cb: &CommandBufferRef,
+        src: &Buffer,
+        src_off: u64,
+        dst: &Buffer,
+        dst_off: u64,
+        n: u32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.copy);
+        enc.set_buffer(0, Some(src), src_off);
+        enc.set_buffer(1, Some(dst), dst_off);
+        enc.set_bytes(2, 4, &n as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (n as u64 + 255) / 256,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_zero(&self, cb: &CommandBufferRef, buf: &Buffer, n: u32) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.zero);
+        enc.set_buffer(0, Some(buf), 0);
+        enc.set_bytes(1, 4, &n as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (n as u64 + 255) / 256,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+
+    pub fn encode_sigmoid_mul(
+        &self,
+        cb: &CommandBufferRef,
+        a: &Buffer,
+        gate: &Buffer,
+        out: &Buffer,
+        n: u32,
+    ) {
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.sigmoid_mul);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_buffer(1, Some(gate), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (n as u64 + 255) / 256,
+            height: 1,
+            depth: 1,
+        };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+        enc.end_encoding();
+    }
+}

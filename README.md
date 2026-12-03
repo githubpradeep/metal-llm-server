@@ -15,6 +15,13 @@ Supports the Gemma 4 instruct family we care about day-to-day:
 | **12B** | Dense ~12B | ~7–8 GB | Yes (F16) | Stronger coding & reasoning on 16–32 GB Macs |
 | **26B-A4B** | MoE ~26B / ~4B active | ~16 GB (UD-Q4_K_M) | Yes (sidecar) | Best quality we run locally; sparse experts |
 
+It also runs **Inkling 2 Mini** (`inkling2_loop`, Thinking Machines Lab) — a
+looped MoE that cycles its middle layers three times per token:
+
+| Model | Kind | Size we use | Notes |
+|-------|------|-------------|-------|
+| **Inkling 2 Mini** | Looped MoE 26.4B / 3.4–5.4B active | ~8.5 GB (UD-IQ2_XXS) | Native relative-position attention + short convs; 48 layer applications per token |
+
 Binary name: `llama-sinks`.
 
 ---
@@ -132,6 +139,22 @@ for how MoE works in this engine.
 | 8 GB | E2B |
 | 16 GB | E4B or 12B; A4B possible but tight |
 | 32 GB+ | 12B or A4B |
+
+---
+
+### Inkling 2 Mini (~8.5 GB) — looped MoE
+
+```bash
+mkdir -p ~/models/inkling-2-mini
+hf download unsloth/Inkling-2-Mini-GGUF \
+  Inkling-2-Mini-UD-IQ2_XXS.gguf \
+  --local-dir ~/models/inkling-2-mini
+```
+
+Repo: [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+
+This is the only flavour implemented so far; the `Mainline_Support/` files
+(same tensor names) would need their quantization types added.
 
 ---
 
@@ -309,6 +332,27 @@ Streaming: add `"stream": true` and use `curl -N`.
 
 Any OpenAI-compatible client works if you set `base_url=http://127.0.0.1:8080/v1`.
 
+### Inkling 2 Mini
+
+It has its own thin serial server (one request at a time; the Gemini-style
+Gemma path's KV pool and batching do not apply):
+
+```bash
+./target/release/llama-sinks \
+  --inkling2-serve ~/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf \
+  --port 8080 --ctx 2048
+```
+
+`reasoning_effort` (`none` … `xhigh`) selects the model's thinking budget; the
+reply separates `reasoning_content` (the thinking block) from `content`.
+Greedy CLI generation, and the crosscheck suite that validates every kernel
+against llama.cpp for this GGUF:
+
+```bash
+./target/release/llama-sinks --inkling2-gen  <gguf> -p "…" -n 64
+./target/release/llama-sinks --inkling2-test <gguf> -n 32
+```
+
 ---
 
 ## Quick CLI generate (no server)
@@ -385,6 +429,11 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
 - Context quality past the model’s trained window may drop even if
   `LLAMA_CTX_SIZE` allows larger KV.
 - Decode tok/s falls as context grows; short-context benches overstate long chat.
+- **Inkling 2 Mini**: one GGUF flavour (UD-IQ2_XXS) and a serial serve path;
+  prompt prefill currently runs token-by-token (~6–7 tok/s on an M1 Pro, the
+  same as decode) rather than batched, so long prompts are slow. Its decode is
+  ~6.4 tok/s versus ~14 tok/s for llama.cpp on the same machine — correctness
+  (see `--inkling2-test`) comes first, speed is the next piece of work.
 
 ---
 

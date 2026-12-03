@@ -29,8 +29,15 @@ pub mod ggml_type {
     pub const Q5_K: u32 = 13;
     pub const Q6_K: u32 = 14;
     pub const IQ2_XXS: u32 = 16;
+    pub const IQ2_XS: u32 = 17;
+    pub const IQ3_XXS: u32 = 18;
+    pub const IQ1_S: u32 = 19;
+    pub const IQ2_S: u32 = 22;
+    pub const IQ4_XS: u32 = 23;
     pub const I32: u32 = 26;
     pub const BF16: u32 = 30;
+    pub const NVFP4: u32 = 40;
+    pub const Q2_0: u32 = 42;
 }
 
 pub fn ggml_type_name(t: u32) -> &'static str {
@@ -46,8 +53,15 @@ pub fn ggml_type_name(t: u32) -> &'static str {
         ggml_type::Q5_K => "Q5_K",
         ggml_type::Q6_K => "Q6_K",
         ggml_type::IQ2_XXS => "IQ2_XXS",
+        ggml_type::IQ2_XS => "IQ2_XS",
+        ggml_type::IQ3_XXS => "IQ3_XXS",
+        ggml_type::IQ1_S => "IQ1_S",
+        ggml_type::IQ2_S => "IQ2_S",
+        ggml_type::IQ4_XS => "IQ4_XS",
         ggml_type::I32 => "I32",
         ggml_type::BF16 => "BF16",
+        ggml_type::NVFP4 => "NVFP4",
+        ggml_type::Q2_0 => "Q2_0",
         _ => "UNKNOWN",
     }
 }
@@ -68,6 +82,16 @@ pub(crate) fn block_spec(t: u32) -> (usize, usize) {
         ggml_type::Q5_K => (QK_K, 176),
         ggml_type::Q6_K => (QK_K, 210),
         ggml_type::IQ2_XXS => (QK_K, 66),
+        ggml_type::IQ2_XS => (QK_K, 74),
+        ggml_type::IQ3_XXS => (QK_K, 98),
+        // block_iq1_s: half d + u8 qs[32] + u16 qh[8] = 50 bytes (not 66).
+        ggml_type::IQ1_S => (QK_K, 50),
+        ggml_type::IQ2_S => (QK_K, 82),
+        ggml_type::IQ4_XS => (QK_K, 136),
+        // block_q2_0: half d + qs[16] (2 bits per value).
+        ggml_type::Q2_0 => (64, 18),
+        // block_nvfp4: 4 UE4M3 sub-scales (16 values each) + 32 packed E2M1 nibbles.
+        ggml_type::NVFP4 => (64, 36),
         _ => panic!("unsupported ggml type id {}", t),
     }
 }
@@ -223,6 +247,56 @@ impl<'a> Cursor<'a> {
 }
 
 impl Gguf {
+    pub fn meta(&self, key: &str) -> Option<&MetaValue> {
+        self.metadata.get(key)
+    }
+    pub fn meta_string(&self, key: &str) -> Option<String> {
+        match self.metadata.get(key) {
+            Some(MetaValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    pub fn meta_f32(&self, key: &str) -> Option<f32> {
+        match self.metadata.get(key) {
+            Some(MetaValue::F32(v)) => Some(*v),
+            Some(MetaValue::F64(v)) => Some(*v as f32),
+            Some(MetaValue::U8(v)) => Some(*v as f32),
+            Some(MetaValue::I8(v)) => Some(*v as f32),
+            Some(MetaValue::U16(v)) => Some(*v as f32),
+            Some(MetaValue::I16(v)) => Some(*v as f32),
+            Some(MetaValue::U32(v)) => Some(*v as f32),
+            Some(MetaValue::I32(v)) => Some(*v as f32),
+            Some(MetaValue::U64(v)) => Some(*v as f32),
+            Some(MetaValue::I64(v)) => Some(*v as f32),
+            _ => None,
+        }
+    }
+    pub fn meta_u64(&self, key: &str) -> Option<u64> {
+        match self.metadata.get(key) {
+            Some(MetaValue::U8(v)) => Some(*v as u64),
+            Some(MetaValue::I8(v)) if *v >= 0 => Some(*v as u64),
+            Some(MetaValue::U16(v)) => Some(*v as u64),
+            Some(MetaValue::I16(v)) if *v >= 0 => Some(*v as u64),
+            Some(MetaValue::U32(v)) => Some(*v as u64),
+            Some(MetaValue::I32(v)) if *v >= 0 => Some(*v as u64),
+            Some(MetaValue::U64(v)) => Some(*v),
+            Some(MetaValue::I64(v)) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+    pub fn meta_arr_u32(&self, key: &str) -> Option<Vec<u32>> {
+        match self.metadata.get(key) {
+            Some(MetaValue::ArrU32(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+    pub fn meta_arr_bool(&self, key: &str) -> Option<Vec<bool>> {
+        match self.metadata.get(key) {
+            Some(MetaValue::ArrBool(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> Self {
         let file = File::open(&path).expect("failed to open gguf file");
         let mmap = unsafe { Mmap::map(&file) }.expect("failed to mmap gguf file");
@@ -463,6 +537,9 @@ pub fn dequant_row_to_f32(ggml_type: u32, row_bytes: &[u8], elems: usize, out: &
     assert_eq!(n, elems, "dequant_row_to_f32: row did not fill elems");
 }
 
+/// Pre-tokenizer for `tokenizer.ggml.pre == "inkling2"`.
+pub const INKLING2_PRE_REGEX: &str = r#"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}&&[^a-z]]*[\p{L}\p{M}&&[^A-Z]]+|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}&&[^a-z]]+[\p{L}\p{M}&&[^A-Z]]*|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+$|\s+(?=\s)|\s+"#;
+
 /// ggml token type ids (tokenizer.ggml.token_type).
 mod token_type {
     pub const CONTROL: i32 = 3;
@@ -526,7 +603,14 @@ pub fn build_tokenizer_from_gguf(path: &str) -> tokenizers::Tokenizer {
             }
         });
 
+    let pre_type = g.get_str("tokenizer.ggml.pre").unwrap_or_default();
+    let is_inkling2 = pre_type == "inkling2";
     let mut bpe_builder = BPE::builder().vocab_and_merges(vocab, merges_vec);
+    if is_inkling2 {
+        // llama.cpp maps `inkling2` to the GPT-4o pre-tokenizer with
+        // ignore_merges (a pre-token that is itself in the vocab is kept whole).
+        bpe_builder = bpe_builder.ignore_merges(true);
+    }
     if is_gpt2_bpe {
         // GPT-2 style: byte-level BPE, no UNK.
         if !unk_token.is_empty() {
@@ -548,8 +632,30 @@ pub fn build_tokenizer_from_gguf(path: &str) -> tokenizers::Tokenizer {
     if is_gpt2_bpe {
         use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
         use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-        // add_prefix_space=false matches typical DeepSeek/GPT-2 GGUF exports.
-        tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+        if is_inkling2 {
+            use tokenizers::pre_tokenizers::sequence::Sequence;
+            use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+            use tokenizers::{PreTokenizerWrapper, SplitDelimiterBehavior};
+            // The GPT-4o pre-tokenizer as llama.cpp applies it without ICU
+            // (LLAMA_VOCAB_PRE_TYPE_GPT4O, second expression). The lookaheads
+            // `(?=[\p{L}\p{M}])([^a-z])` are rewritten as class intersections
+            // and `\s+(?!\S)` as `\s+$|\s+(?=\s)` so the lookahead-free `regex`
+            // engine accepts it; the semantics are unchanged.
+            let split = Split::new(
+                SplitPattern::Regex(INKLING2_PRE_REGEX.to_string()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .expect("inkling2 pre-tokenizer regex");
+            let byte_level = ByteLevel::new(false, false, false);
+            tok.with_pre_tokenizer(Some(Sequence::new(vec![
+                PreTokenizerWrapper::Split(split),
+                PreTokenizerWrapper::ByteLevel(byte_level),
+            ])));
+        } else {
+            // add_prefix_space=false matches typical DeepSeek/GPT-2 GGUF exports.
+            tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+        }
         tok.with_decoder(Some(ByteLevelDecoder::new(true, false, false)));
     } else {
         // SentencePiece-style whitespace handling: spaces <-> U+2581 ("▁").
@@ -867,7 +973,201 @@ fn dequant_blocks(ggml_type: u32, data: &[u8], total_elems: usize, mut sink: imp
                 i += n;
             }
         }
+        ggml_type::IQ2_XS => {
+            // block_iq2_xs: half d, u16 qs[32] (9-bit grid index + 7-bit signs), u8 scales[8]
+            use crate::inkling2::iquant_tables::{IQ2XS_GRID, KSIGNS_IQ2XS, KMASK_IQ2XS};
+            let mut out = [0.0f32; QK_K];
+            let nb = total_elems / QK_K;
+            for b in 0..nb {
+                let base = b * 74;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let qs = &data[base + 2..base + 66];
+                let scales = &data[base + 66..base + 74];
+                for ib32 in 0..QK_K / 32 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f32) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let o = 2 * (4 * ib32 + l);
+                        let q = u16::from_le_bytes([qs[o], qs[o + 1]]);
+                        let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                        let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                        let dl = db[l / 2];
+                        for j in 0..8 {
+                            out[ib32 * 32 + l * 8 + j] =
+                                dl * grid[j] as f32 * if signs & KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::IQ2_S => {
+            // block_iq2_s: half d, u8 qs[64] (low 32 grid idx, high 32 signs), u8 qh[8], u8 scales[8]
+            use crate::inkling2::iquant_tables::{IQ2S_GRID, KMASK_IQ2XS};
+            let mut out = [0.0f32; QK_K];
+            let nb = total_elems / QK_K;
+            for b in 0..nb {
+                let base = b * 82;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let qs = &data[base + 2..base + 66];
+                let qh = &data[base + 66..base + 74];
+                let scales = &data[base + 74..base + 82];
+                let signs = &qs[QK_K / 8..QK_K / 4];
+                for ib32 in 0..QK_K / 32 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f32) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let dl = db[l / 2];
+                        // qs[l] low 8 bits + 2 bits from qh[ib32] at position (8-2l)
+                        let idx = (qs[4 * ib32 + l] as usize)
+                            | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                        let grid = IQ2S_GRID[idx].to_le_bytes();
+                        let sg = signs[4 * ib32 + l];
+                        for j in 0..8 {
+                            out[ib32 * 32 + l * 8 + j] =
+                                dl * grid[j] as f32 * if sg & KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::IQ3_XXS => {
+            // block_iq3_xxs: half d, u8 qs[96] (first 64 grid indices, last 32 scales+signs)
+            use crate::inkling2::iquant_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS, KMASK_IQ2XS};
+            let mut out = [0.0f32; QK_K];
+            let nb = total_elems / QK_K;
+            for b in 0..nb {
+                let base = b * 98;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let qs = &data[base + 2..base + 66];
+                let sas = &data[base + 66..base + 98];
+                for ib32 in 0..QK_K / 32 {
+                    let aux32 = u32::from_le_bytes([
+                        sas[4 * ib32],
+                        sas[4 * ib32 + 1],
+                        sas[4 * ib32 + 2],
+                        sas[4 * ib32 + 3],
+                    ]);
+                    let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+                    for l in 0..4 {
+                        let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                        let g1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                        let g2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                        for j in 0..4 {
+                            out[ib32 * 32 + l * 8 + j] = db * g1[j] as f32
+                                * if signs & KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 };
+                            out[ib32 * 32 + l * 8 + j + 4] = db * g2[j] as f32
+                                * if signs & KMASK_IQ2XS[j + 4] != 0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::IQ1_S => {
+            // block_iq1_s (50 bytes): half d; u8 qs[32]; u16 qh[8].
+            use crate::inkling2::iquant_tables::{IQ1S_DELTA, IQ1S_GRID};
+            let mut out = [0.0f32; QK_K];
+            let nb = total_elems / QK_K;
+            for b in 0..nb {
+                let base = b * 50;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let qs = &data[base + 2..base + 2 + QK_K / 8];
+                let qh = &data[base + 2 + QK_K / 8..base + 50];
+                for ib in 0..QK_K / 32 {
+                    let qh_ib = u16::from_le_bytes([qh[2 * ib], qh[2 * ib + 1]]);
+                    let dl = d * (2.0 * ((qh_ib >> 12) & 7) as f32 + 1.0);
+                    let delta = if qh_ib & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+                    for l in 0..4 {
+                        let idx = (qs[4 * ib + l] as usize) | ((((qh_ib >> (3 * l)) & 7) as usize) << 8);
+                        let grid = IQ1S_GRID[idx].to_le_bytes();
+                        for j in 0..8 {
+                            // grid bytes are signed int8 (0xff == -1)
+                            out[ib * 32 + l * 8 + j] = dl * ((grid[j] as i8) as f32 + delta);
+                        }
+                    }
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::IQ4_XS => {
+            use crate::inkling2::iquant_tables::KVALUES_IQ4NL;
+            let mut out = [0.0f32; QK_K];
+            let nb = total_elems / QK_K;
+            for b in 0..nb {
+                let base = b * 136;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let scales_h = u16::from_le_bytes([data[base + 2], data[base + 3]]);
+                let scales_l = &data[base + 4..base + 4 + QK_K / 64];
+                let qs = &data[base + 4 + QK_K / 64..base + 136];
+                for ib in 0..QK_K / 32 {
+                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) as i32
+                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let dl = d * (ls - 32) as f32;
+                    for j in 0..16 {
+                        out[ib * 32 + j] = dl * KVALUES_IQ4NL[(qs[16 * ib + j] & 0xf) as usize] as f32;
+                        out[ib * 32 + j + 16] = dl * KVALUES_IQ4NL[(qs[16 * ib + j] >> 4) as usize] as f32;
+                    }
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::Q2_0 => {
+            let mut out = [0.0f32; 64];
+            let nb = total_elems / 64;
+            for b in 0..nb {
+                let base = b * 18;
+                let d = f16_to_f32(u16::from_le_bytes([data[base], data[base + 1]]));
+                let qs = &data[base + 2..base + 18];
+                for j in 0..64 {
+                    let q = (qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+                    // 00=-1, 01=0, 10=+1, 11=+2
+                    out[j] = (q as i32 - 1) as f32 * d;
+                }
+                sink(&out);
+            }
+        }
+        ggml_type::NVFP4 => {
+            use crate::inkling2::iquant_tables::KVALUES_FP4;
+            let mut out = [0.0f32; 64];
+            let nb = total_elems / 64;
+            for b in 0..nb {
+                let base = b * 36;
+                let ds = &data[base..base + 4];
+                let qs = &data[base + 4..base + 36];
+                for s in 0..4 {
+                    let d = ue4m3_to_f32(ds[s]);
+                    for j in 0..8 {
+                        let byte = qs[s * 8 + j];
+                        out[s * 16 + j] = KVALUES_FP4[(byte & 0x0f) as usize] as f32 * d;
+                        out[s * 16 + j + 8] = KVALUES_FP4[(byte >> 4) as usize] as f32 * d;
+                    }
+                }
+                sink(&out);
+            }
+        }
         other => panic!("dequant: unsupported ggml type {}", other),
+    }
+}
+
+/// UE4M3 (unsigned E4M3, bias 7) decode as used by NVFP4 block scales.
+/// Mirrors ggml `ggml_ue4m3_to_fp32`: value * 0.5 to match the doubled E2M1 kvalues.
+#[inline]
+pub(crate) fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xf) as i32;
+    let man = (x & 0x7) as f32;
+    if exp == 0 {
+        man * (2.0f32).powi(-9) * 0.5
+    } else {
+        (1.0 + man / 8.0) * (2.0f32).powi(exp - 7) * 0.5
     }
 }
 
