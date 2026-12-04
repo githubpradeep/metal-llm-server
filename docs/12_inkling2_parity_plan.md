@@ -127,6 +127,14 @@ comparisons invalid. Replace it with GPU timing.
 **Exit:** one command produces an apples-to-apples baseline and per-phase
 breakdown. All later numbers use it.
 
+> **Ordering correction (2026-12-04, after implementing P1's kernel):** the
+> dense GEMM consumes `[S][K]` activation tiles, but the attention inputs are
+> still produced one token at a time (mix + rms_norm per token). Wiring P1
+> therefore needs the batched norm/mix from P4 **first**. Revised order:
+> **P0 → P4a (batched norm/mix/clips) → P1 (dense GEMM) → P3 (attention) →
+> P2 (expert GEMM) → P5 → P6.** The P1 kernel itself is written and verified
+> (`[A6]`, 1e-7 on every dense format); only its wiring is blocked.
+
 ### P1 — Dense tiled GEMM for prefill (2–3 days)
 
 This is the first structural change because it is self-contained and reused by

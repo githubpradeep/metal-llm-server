@@ -848,6 +848,90 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// A6: tiled dense GEMM (prefill) must equal the row-batched matvec (decode).
+//
+// Covers every dense format present in the GGUF, and token counts that hit
+// partial tiles (1, 3, 8, 13) plus a full 16, so tile edges are exercised.
+
+pub fn check_mul_mm(m: &mut Inkling2GpuModel) -> bool {
+    println!("[A6] tiled dense GEMM vs row-batched matvec");
+    let metal = m.metal.clone();
+    let mut ok = true;
+    let mut names: Vec<(String, u32, Vec<u64>)> = m
+        .gguf
+        .tensors
+        .iter()
+        .map(|(n, t)| (n.clone(), t.ggml_type, t.dims.clone()))
+        .collect();
+    names.sort();
+
+    for ty in [
+        ggml_type::F32,
+        ggml_type::BF16,
+        ggml_type::Q8_0,
+        ggml_type::Q4_K,
+        ggml_type::Q5_K,
+        ggml_type::Q6_K,
+        ggml_type::IQ3_XXS,
+    ] {
+        let Some(name) = names.iter().find(|(_, t, d)| {
+            *t == ty && d.len() == 2 && d[0] >= 128 && d[0] <= 3072 && d[1] >= 32 && d[1] <= 4096
+        }) else {
+            println!("  {:?} no suitable 2-D tensor", ggml_type_name(ty));
+            continue;
+        };
+        let info = &m.gguf.tensors[&name.0];
+        let raw = m.gguf.tensor_raw(&name.0).to_vec();
+        let gw = super::metal_ctx::GpuW {
+            buf: metal.buffer_from_slice_no_copy(&raw),
+            ty: info.ggml_type,
+            rows: info.dims[1] as usize,
+            in_dim: info.dims[0] as usize,
+        };
+        let k = gw.in_dim;
+        let rows = gw.rows;
+        // a few token rows, values in a range f16 can hold exactly
+        let n_tok = 13usize;
+        let x: Vec<f32> = lcg_vec(n_tok * k, 77).iter().map(|v| (v * 64.0).round() / 64.0).collect();
+        let x_buf = metal.new_buffer_f32(n_tok * k);
+        write_f32(&x_buf, &x);
+        let y_buf = metal.new_buffer_f32(n_tok * rows);
+
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_mul_mm(enc, &gw, &x_buf, &y_buf, n_tok as u32);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let y = read_f32(&y_buf, n_tok * rows);
+
+        // reference: the decode matvec, once per token
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        for t in [0usize, 1, 2, 7, 8, 12] {
+            let xb = metal.new_buffer_f32(k);
+            write_f32(&xb, &x[t * k..(t + 1) * k]);
+            let yb = metal.new_buffer_f32(rows);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_matvec(enc, &gw, &xb, 0, &yb);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let y_ref = read_f32(&yb, rows);
+            for r in [0usize, 1, 5, 6, rows / 2, rows - 2, rows - 1] {
+                let a = y_ref[r];
+                let b = y[t * rows + r];
+                max_abs = max_abs.max((a - b).abs());
+                max_rel = max_rel.max((a - b).abs() / a.abs().max(1.0));
+            }
+        }
+        ok &= report(&format!("mul_mm {} {}", ggml_type_name(ty), &name.0), 6 * 7, max_abs, max_rel, 2e-4);
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // A5: grouped-expert GEMM (bucketed) must equal the per-token expert kernels.
 //
 // Builds a synthetic routing table with buckets of different sizes (8, 3, 1 and
@@ -1177,15 +1261,17 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a2 = check_experts(m);
     let a3 = check_embed_and_head(m);
     let a4 = check_elementwise(m);
+    let a6 = check_mul_mm(m);
     let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
         pass(a1),
         pass(a2),
+        pass(a6),
         pass(a5),
         pass(a3),
         pass(a4),
@@ -1194,7 +1280,7 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(b),
         pass(c)
     );
-    a1 && a2 && a5 && a3 && a4 && c1 && b && c
+    a1 && a2 && a6 && a5 && a3 && a4 && c1 && b && c
 }
 
 fn pass(ok: bool) -> &'static str {

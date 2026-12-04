@@ -64,6 +64,14 @@ pub struct InkMetal {
     pub moe_down_q2_0: ComputePipelineState,
     pub moe_down_nvfp4: ComputePipelineState,
     pub moe_bucket: ComputePipelineState,
+    pub mm_f32: ComputePipelineState,
+    pub mm_f16: ComputePipelineState,
+    pub mm_bf16: ComputePipelineState,
+    pub mm_q8_0: ComputePipelineState,
+    pub mm_q4_k: ComputePipelineState,
+    pub mm_q5_k: ComputePipelineState,
+    pub mm_q6_k: ComputePipelineState,
+    pub mm_iq3_xxs: ComputePipelineState,
     pub moe_reduce_slots: ComputePipelineState,
     pub ge16_iq1_s: ComputePipelineState,
     pub ge16_iq2_xxs: ComputePipelineState,
@@ -163,6 +171,14 @@ impl InkMetal {
         let p_dn_q2_0 = get("ink2_moe_down_q2_0");
         let p_dn_nvfp4 = get("ink2_moe_down_nvfp4");
         let p_moe_bucket = get("ink2_moe_bucket");
+        let p_mm_f32 = get("ink2_mm_f32");
+        let p_mm_f16 = get("ink2_mm_f16");
+        let p_mm_bf16 = get("ink2_mm_bf16");
+        let p_mm_q8_0 = get("ink2_mm_q8_0");
+        let p_mm_q4_k = get("ink2_mm_q4_k");
+        let p_mm_q5_k = get("ink2_mm_q5_k");
+        let p_mm_q6_k = get("ink2_mm_q6_k");
+        let p_mm_iq3_xxs = get("ink2_mm_iq3_xxs");
         let p_moe_reduce_slots = get("ink2_moe_reduce_slots");
         let p_ge16_iq1_s = get("ink2_ge16_iq1_s");
         let p_ge16_iq2_xxs = get("ink2_ge16_iq2_xxs");
@@ -222,6 +238,14 @@ impl InkMetal {
             moe_down_q2_0: p_dn_q2_0,
             moe_down_nvfp4: p_dn_nvfp4,
             moe_bucket: p_moe_bucket,
+            mm_f32: p_mm_f32,
+            mm_f16: p_mm_f16,
+            mm_bf16: p_mm_bf16,
+            mm_q8_0: p_mm_q8_0,
+            mm_q4_k: p_mm_q4_k,
+            mm_q5_k: p_mm_q5_k,
+            mm_q6_k: p_mm_q6_k,
+            mm_iq3_xxs: p_mm_iq3_xxs,
             moe_reduce_slots: p_moe_reduce_slots,
             ge16_iq1_s: p_ge16_iq1_s,
             ge16_iq2_xxs: p_ge16_iq2_xxs,
@@ -338,6 +362,46 @@ impl InkMetal {
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Tiled dense GEMM: y[t][row] = dot(W[row], x[t]) for a tile of tokens.
+    /// Falls back to the row-batched matvec when n_tokens == 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mul_mm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        w: &GpuW,
+        x: &Buffer,
+        y: &Buffer,
+        n_tok: u32,
+    ) {
+        let pipe = match w.ty {
+            ggml_type::F32 => &self.mm_f32,
+            ggml_type::F16 => &self.mm_f16,
+            ggml_type::BF16 => &self.mm_bf16,
+            ggml_type::Q8_0 => &self.mm_q8_0,
+            ggml_type::Q4_K => &self.mm_q4_k,
+            ggml_type::Q5_K => &self.mm_q5_k,
+            ggml_type::Q6_K => &self.mm_q6_k,
+            ggml_type::IQ3_XXS => &self.mm_iq3_xxs,
+            other => panic!("ink2 mul_mm: unsupported weight type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&w.buf), 0);
+        enc.set_buffer(1, Some(x), 0);
+        enc.set_buffer(2, Some(y), 0);
+        let k = w.in_dim as u32;
+        let rows = w.rows as u32;
+        enc.set_bytes(3, 4, &k as *const u32 as *const _);
+        enc.set_bytes(4, 4, &rows as *const u32 as *const _);
+        enc.set_bytes(5, 4, &n_tok as *const u32 as *const _);
+        let tg = MTLSize {
+            width: (w.rows as u64 + 7) / 8,
+            height: (n_tok as u64 + 7) / 8,
+            depth: 1,
+        };
+        let th = MTLSize { width: 128, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
 

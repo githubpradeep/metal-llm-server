@@ -2934,3 +2934,170 @@ kernel void name(                                                               
 
 MOE_GEMM_DOWN(ink2_gd16_q2_0, dequant_q2_0, 64, 18, 64)
 MOE_GEMM_DOWN(ink2_gd16_nvfp4, dequant_nvfp4, 64, 36, 64)
+
+
+// ===========================================================================
+// P1: tiled dense GEMM for prefill.
+//
+// Prefill currently runs one matvec per prompt token, so each layer's weights
+// are streamed once per token. This kernel streams them once per (row tile,
+// K tile) and reuses the dequantised tile for BT prompt tokens.
+//
+//   grid: (ceil(rows / BR), ceil(n_tokens / BT))   threads: 128
+//   threadgroup: wq[BR][BK] and xv[BT][BK] as f32 (4 KB each)
+//
+// Dequantisation is the same 32-value index math the verified dchunk_*
+// helpers use, only storing into the tile instead of consuming activations.
+
+// 32 values of one block chunk (chunk c of a BLK_ELEMS block) into `out`.
+
+static inline void deq32_f32(device const uchar *blk, uint c, thread float *out) {
+    device const float *w = (device const float *)(blk + c * 128);
+    for (uint u = 0; u < 32; ++u) out[u] = w[u];
+}
+static inline void deq32_f16(device const uchar *blk, uint c, thread float *out) {
+    device const uchar *w = blk + c * 64;
+    for (uint u = 0; u < 32; ++u) out[u] = f16le(w + u * 2);
+}
+static inline void deq32_bf16(device const uchar *blk, uint c, thread float *out) {
+    device const uchar *w = blk + c * 64;
+    for (uint u = 0; u < 32; ++u) out[u] = bf16le(w + u * 2);
+}
+static inline void deq32_q8_0(device const uchar *blk, uint c, thread float *out) {
+    device const uchar *qs = blk + 2;
+    float d = f16le(blk);
+    for (uint u = 0; u < 32; ++u) out[u] = (float)((int8_t)qs[u]) * d;
+}
+static inline void deq32_q4_k(device const uchar *blk, uint c, thread float *out) {
+    float d = f16le(blk), dmin = f16le(blk + 2);
+    uchar sc, m;
+    k4_scale_min(2 * (c / 2) + (c % 2), blk + 4, sc, m);
+    float dl = d * (float)sc, mn = dmin * (float)m;
+    bool hi = (c % 2) != 0;
+    device const uchar *q = blk + 16 + (c / 2) * 32;
+    for (uint l = 0; l < 32; ++l) {
+        out[l] = dl * (float)(hi ? (q[l] >> 4) : (q[l] & 0xF)) - mn;
+    }
+}
+static inline void deq32_q5_k(device const uchar *blk, uint c, thread float *out) {
+    float d = f16le(blk), dmin = f16le(blk + 2);
+    uint g = c / 2;
+    uchar sc, m;
+    k4_scale_min(2 * g + (c % 2), blk + 4, sc, m);
+    float dl = d * (float)sc, mn = dmin * (float)m;
+    bool hi = (c % 2) != 0;
+    uchar bit = (uchar)(1u << (2 * g + (hi ? 1 : 0)));
+    device const uchar *qh = blk + 16;
+    device const uchar *q = blk + 48 + (c / 2) * 32;
+    for (uint l = 0; l < 32; ++l) {
+        float qv = hi ? (float)(q[l] >> 4) : (float)(q[l] & 0xF);
+        if (qh[l] & bit) qv += 16.0f;
+        out[l] = dl * qv - mn;
+    }
+}
+static inline void deq32_q6_k(device const uchar *blk, uint c, thread float *out) {
+    device const uchar *ql = blk;
+    device const uchar *qh = blk + 128;
+    device const uchar *sc = blk + 192;
+    float d = f16le(blk + 208);
+    uint hq = c / 4, q = c % 4;
+    device const uchar *qlh = ql + hq * 64;
+    device const uchar *qhh = qh + hq * 32;
+    device const uchar *sch = sc + hq * 8;
+    bool hi = q >= 2;
+    uint qoff = (q % 2) ? 32 : 0;
+    for (uint l = 0; l < 32; ++l) {
+        uchar ql6 = hi ? (qlh[l + qoff] >> 4) : (qlh[l + qoff] & 0xF);
+        uchar qh2 = (qhh[l] >> (2 * q)) & 3;
+        float qv = (float)((int)(ql6 | (qh2 << 4)) - 32);
+        float s = (float)(int8_t)sch[(l / 16) + 2 * q];
+        out[l] = d * s * qv;
+    }
+}
+static inline void deq32_iq3_xxs(device const uchar *blk, uint c, thread float *out) {
+    float d = f16le(blk);
+    device const uchar *qs = blk + 2;
+    device const uchar *sas = blk + 66;
+    uint aux = as_type<uint>(uchar4(sas[4 * c + 0], sas[4 * c + 1], sas[4 * c + 2], sas[4 * c + 3]));
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    for (uint l = 0; l < 4; ++l) {
+        uchar signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        uchar4 b1 = as_type<uchar4>(iq3xxs_grid[qs[8 * c + 2 * l + 0]]);
+        uchar4 b2 = as_type<uchar4>(iq3xxs_grid[qs[8 * c + 2 * l + 1]]);
+        for (uint u = 0; u < 4; ++u) {
+            float v1 = db * (float)b1[u] * ((signs & kmask_iq2xs[u + 0]) ? -1.0f : 1.0f);
+            float v2 = db * (float)b2[u] * ((signs & kmask_iq2xs[u + 4]) ? -1.0f : 1.0f);
+            out[l * 8 + u + 0] = v1;
+            out[l * 8 + u + 4] = v2;
+        }
+    }
+}
+
+#define MM_BR 8      // output rows per threadgroup
+#define MM_BT 8      // prompt tokens per threadgroup
+#define MM_BK 128    // K values per tile (4 x 32-value chunks)
+
+// y[t][row] = dot(w[row], x[t]) over the whole K dimension.
+#define DENSE_MM(name, DEQ32, BLK_ELEMS, BLK_BYTES)                                      \
+kernel void name(                                                                          \
+    device const uchar *w [[buffer(0)]],        /* [rows][K] */                             \
+    device const float *x [[buffer(1)]],        /* [n_tok][K] */                            \
+    device float *y [[buffer(2)]],              /* [n_tok][rows] */                          \
+    constant uint &K [[buffer(3)]],                                                        \
+    constant uint &rows [[buffer(4)]],                                                     \
+    constant uint &n_tok [[buffer(5)]],                                                    \
+    uint2 tg [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]])                                              \
+{                                                                                          \
+    const uint row0 = tg.x * MM_BR;                                                        \
+    const uint t0 = tg.y * MM_BT;                                                          \
+    if (row0 >= rows || t0 >= n_tok) return;                                               \
+    const uint nb = K / BLK_ELEMS;                                                         \
+    const uint chunks_per_tile = MM_BK / 32;                                               \
+    const uint n_kt = K / MM_BK;                                                           \
+    threadgroup float wq[MM_BR][MM_BK];                                                    \
+    threadgroup float xv[MM_BT][MM_BK];                                                    \
+    /* one (row, token) pair per thread; MM_BR*MM_BT = 64 <= 128 */                        \
+    float acc = 0.0f;                                                                      \
+    const uint r = tid % MM_BR, t = tid / MM_BR;                                           \
+    const bool active = tid < MM_BR * MM_BT;                                               \
+    for (uint kt = 0; kt < n_kt; ++kt) {                                                   \
+        /* tiles are addressed in 32-value chunks so a tile never straddles a   \
+           block boundary: chunk index -> (block, chunk-in-block) */            \
+        const uint cpb = BLK_ELEMS / 32;                                                  \
+        const uint cbase = (kt * MM_BK) / 32;                                             \
+        /* dequantise the weight tile: MM_BR rows x 4 chunks */                            \
+        for (uint i = tid; i < MM_BR * chunks_per_tile; i += 128) {                        \
+            uint rr = i / chunks_per_tile, cc = i % chunks_per_tile;                       \
+            uint ci = cbase + cc;                                                          \
+            float vals[32];                                                                \
+            DEQ32(w + (size_t)(row0 + rr) * nb * BLK_BYTES + (size_t)(ci / cpb) * BLK_BYTES, ci % cpb, vals); \
+            for (uint u = 0; u < 32; ++u) wq[rr][cc * 32 + u] = vals[u];                    \
+        }                                                                                  \
+        /* load the activation tile: MM_BT tokens x MM_BK values */                        \
+        for (uint i = tid; i < MM_BT * MM_BK; i += 128) {                                  \
+            uint tt = i / MM_BK, cc = i % MM_BK;                                           \
+            uint tok = t0 + tt;                                                            \
+            xv[tt][cc] = tok < n_tok ? x[(size_t)tok * K + kt * MM_BK + cc] : 0.0f;        \
+        }                                                                                  \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                   \
+        if (active && t0 + t < n_tok && row0 + r < rows) {                                 \
+            float s = 0.0f;                                                                \
+            for (uint c = 0; c < MM_BK; ++c) s += wq[r][c] * xv[t][c];                     \
+            acc += s;                                                                      \
+        }                                                                                  \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                   \
+    }                                                                                      \
+    if (active && t0 + t < n_tok && row0 + r < rows) {                                     \
+        y[(size_t)(t0 + t) * rows + row0 + r] = acc;                                       \
+    }                                                                                      \
+}
+
+DENSE_MM(ink2_mm_f32, deq32_f32, 32, 128)
+DENSE_MM(ink2_mm_f16, deq32_f16, 32, 64)
+DENSE_MM(ink2_mm_bf16, deq32_bf16, 32, 64)
+DENSE_MM(ink2_mm_q8_0, deq32_q8_0, 32, 34)
+DENSE_MM(ink2_mm_q4_k, deq32_q4_k, 256, 144)
+DENSE_MM(ink2_mm_q5_k, deq32_q5_k, 256, 176)
+DENSE_MM(ink2_mm_q6_k, deq32_q6_k, 256, 210)
+DENSE_MM(ink2_mm_iq3_xxs, deq32_iq3_xxs, 256, 98)
