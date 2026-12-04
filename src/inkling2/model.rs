@@ -92,6 +92,17 @@ pub struct InkScratch {
     pub wts_moe: Buffer,        // [CHUNK][8]  routing weights
     pub bucket_ids: Buffer,     // [128][MAXT] token indices (i32)
     pub bucket_n: Buffer,       // [128]
+    // Chunked dense-prep scratch (INK2_BATCH_DENSE): attention inputs and the
+    // q/k/v/rel/sink projections for a whole chunk.
+    pub attn_in_c: Buffer,      // [CHUNK][3][2304]
+    pub in_qc: Buffer,          // [CHUNK][2304]
+    pub in_kc: Buffer,          // [CHUNK][2304]
+    pub in_vc: Buffer,          // [CHUNK][2304]
+    pub qc: Buffer,             // [CHUNK][3072]
+    pub k0c: Buffer,            // [CHUNK][1024]
+    pub v0c: Buffer,            // [CHUNK][1024]
+    pub rc: Buffer,             // [CHUNK][384]
+    pub sinksc: Buffer,         // [CHUNK][24]
     pub cur: Buffer,            // 2304 residual stream (single-token scratch)
     pub inp_sa: Buffer,         // 2304 layer input snapshot
     pub blocks: Buffer,         // [4][2304] block-start inputs
@@ -151,6 +162,15 @@ impl InkScratch {
             wts_moe: f(super::forward::CHUNK * 8),
             bucket_ids: metal.device.new_buffer(128 * 64 * 4, MTLResourceOptions::StorageModeShared),
             bucket_n: metal.device.new_buffer(128 * 4, MTLResourceOptions::StorageModeShared),
+            attn_in_c: f(super::forward::CHUNK * 3 * 2304),
+            in_qc: f(super::forward::CHUNK * 2304),
+            in_kc: f(super::forward::CHUNK * 2304),
+            in_vc: f(super::forward::CHUNK * 2304),
+            qc: f(super::forward::CHUNK * 3072),
+            k0c: f(super::forward::CHUNK * 1024),
+            v0c: f(super::forward::CHUNK * 1024),
+            rc: f(super::forward::CHUNK * 384),
+            sinksc: f(super::forward::CHUNK * 24),
             cur: f(2304),
             inp_sa: f(2304),
             blocks: f(4 * 2304),
@@ -227,6 +247,8 @@ pub struct Inkling2GpuModel {
     /// Use the grouped-expert GEMM for prefill (INK2_MOE_GEMM=1). Measured
     /// slower than the per-token kernels at chunk <= 32, see AGENTS.md E30.
     pub moe_gemm: bool,
+    /// Batch the dense attention prep (mix/norm/qkv projections) over a chunk.
+    pub batch_dense: bool,
 }
 
 impl Inkling2GpuModel {
@@ -411,6 +433,7 @@ impl Inkling2GpuModel {
         let ablate_ffn = ablate.contains("ffn");
         let ablate_head = ablate.contains("head");
         let moe_gemm = std::env::var("INK2_MOE_GEMM").map(|v| v == "1").unwrap_or(false);
+        let batch_dense = std::env::var("INK2_BATCH_DENSE").map(|v| v == "1").unwrap_or(false);
         let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
 
         Ok(Self {
@@ -437,6 +460,7 @@ impl Inkling2GpuModel {
             ablate_head,
             chunk,
             moe_gemm,
+            batch_dense,
         })
     }
 

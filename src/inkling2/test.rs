@@ -419,7 +419,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
     {
         let v = lcg_vec(1024, 5);
         write_f32(&sc.v_c, &v);
-        run(&metal, &|enc| metal.encode_rms_norm_v(enc, &sc.v_c, &sc.v, eps));
+        run(&metal, &|enc| metal.encode_rms_norm_v(enc, &sc.v_c, 0, &sc.v, eps));
         let mut expect = vec![0.0f32; 1024];
         for h in 0..8 {
             let inv = rms_inv(&v[h * 128..(h + 1) * 128], eps);
@@ -447,7 +447,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let qc = read_f32(&layer.q_clip, 3072);
         write_f32(&sc.q_raw, &q);
         for tau in [1.0f32, 1.37] {
-            run(&metal, &|enc| metal.encode_q_clip(enc, &sc.q_raw, &layer.q_clip, tau, &sc.q));
+            run(&metal, &|enc| metal.encode_q_clip(enc, &sc.q_raw, 0, &layer.q_clip, tau, &sc.q));
             ok &= close(
                 &format!("q_clip tau={tau}"),
                 &read_f32(&sc.q, 3072),
@@ -457,12 +457,12 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         }
         let k = lcg_vec(1024, 8);
         write_f32(&sc.k_c, &k);
-        run(&metal, &|enc| metal.encode_k_clip(enc, &sc.k_c, &sc.k));
+        run(&metal, &|enc| metal.encode_k_clip(enc, &sc.k_c, 0, &sc.k));
         ok &= close("k_clip", &read_f32(&sc.k, 1024), &clip(&k, &vec![1.0; 1024], qk_clip, 1.0, 128), 1e-4);
         let r = lcg_vec(384, 9);
         let rc = read_f32(&layer.rel_clip, 384);
         write_f32(&sc.r_raw, &r);
-        run(&metal, &|enc| metal.encode_r_clip(enc, &sc.r_raw, &layer.rel_clip, 1.21, &sc.r));
+        run(&metal, &|enc| metal.encode_r_clip(enc, &sc.r_raw, 0, &layer.rel_clip, 1.21, &sc.r));
         ok &= close("r_clip", &read_f32(&sc.r, 384), &clip(&r, &rc, rel_clip, 1.21, 16), 1e-4);
     }
     // ---- short conv: static taps + state shift, and dynamic per-head taps
@@ -531,7 +531,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let rel_bias = f32_tensor_f32(&m.gguf, "blk.6.attn_rel_bias.weight");
         write_f32(&sc.r, &r);
         write_f32(&sc.sinks, &sinks);
-        run(&metal, &|enc| metal.encode_table_build(enc, &layer.rel_bias, &sc.r, &sc.sinks, &sc.table));
+        run(&metal, &|enc| metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, &sc.sinks, 0, &sc.table));
         let mut expect = vec![0.0f32; 24 * 1025];
         for h in 0..24 {
             for d in 0..1024 {
@@ -566,7 +566,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let table = read_f32(&sc.table, 24 * 1025);
         for (pos, window, label) in [(37u32, 0u32, "attn full (pos 37)"), (1500u32, 1024u32, "attn SWA ring (pos 1500)")] {
             run(&metal, &|enc| {
-                metal.encode_attn(enc, &sc.q, &kbuf, &vbuf, &sc.table, &sc.attn_out, pos, cap as u32, window)
+                metal.encode_attn(enc, &sc.q, 0, &kbuf, &vbuf, &sc.table, &sc.attn_out, pos, cap as u32, window)
             });
             let start = if window != 0 { pos + 1 - window } else { 0 };
             let mut expect = vec![0.0f32; 3072];
@@ -868,7 +868,7 @@ pub fn check_batched_ops(m: &mut Inkling2GpuModel) -> bool {
         let out_batch = metal.new_buffer_f32(rows * N_EMBD);
         let cb = metal.queue.new_command_buffer();
         let enc = metal.new_encoder(cb);
-        metal.encode_rms_norm_rows(enc, &dst, &layer.ffn_norm, &out_batch, rows as u32, N_EMBD as u32, eps, N_EMBD as u32);
+        metal.encode_rms_norm_rows(enc, &dst, &layer.ffn_norm, &out_batch, rows as u32, N_EMBD as u32, eps, N_EMBD as u32, 0, N_EMBD as u32);
         enc.end_encoding();
         cb.commit();
         cb.wait_until_completed();

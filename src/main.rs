@@ -338,6 +338,53 @@ fn main() {
         }
         return;
     }
+    // Microbenchmark: tiled mul_mm vs one matvec per token, on a real tensor.
+    if args.iter().any(|a| a == "--ink2-mm-bench") {
+        let mut model = inkling2::Inkling2GpuModel::load(&model_dir, 1024)
+            .unwrap_or_else(|e| panic!("load failed: {e}"));
+        let metal = model.metal.clone();
+        let w = model.layers[0].wq.clone();
+        println!("tensor: q [{} rows x {} in, {:?}]", w.rows, w.in_dim, crate::gguf::ggml_type_name(w.ty));
+        for n_tok in [1usize, 4, 8, 16] {
+            let x = metal.new_buffer_f32(n_tok * w.in_dim);
+            let y = metal.new_buffer_f32(n_tok * w.rows);
+            let iters = 20;
+            // tiled GEMM
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                metal.encode_mul_mm(enc, &w, &x, &y, n_tok as u32);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            }
+            let mm = t0.elapsed().as_secs_f64() / iters as f64;
+            // per-token matvecs
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                for t in 0..n_tok {
+                    metal.encode_matvec(enc, &w, &x, (t * w.in_dim * 4) as u64, &y);
+                }
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            }
+            let mv = t1.elapsed().as_secs_f64() / iters as f64;
+            println!(
+                "  n_tok={:>2}: mul_mm {:7.2} ms  ({:6.2} ms/token)   matvec {:7.2} ms  ({:6.2} ms/token)   ratio {:.2}",
+                n_tok,
+                mm * 1e3,
+                mm * 1e3 / n_tok as f64,
+                mv * 1e3,
+                mv * 1e3 / n_tok as f64,
+                mm / mv
+            );
+        }
+        return;
+    }
     // Paired benchmark: identical prompts to `tools/ink2_bench.py`, so ours and
     // llama.cpp can be compared case by case (see docs/12_inkling2_parity_plan.md).
     if args.iter().any(|a| a == "--inkling2-bench") {

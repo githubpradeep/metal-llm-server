@@ -39,6 +39,12 @@ fn cur_off(t: usize) -> u64 {
     t as u64 * CUR_BYTES
 }
 
+/// Byte offset of chunk token `t`'s slice in a [CHUNK][dim] buffer.
+#[inline]
+fn row_off(t: usize, dim: u64) -> u64 {
+    t as u64 * dim * 4
+}
+
 #[inline]
 fn blocks_off(t: usize) -> u64 {
     t as u64 * BLOCKS_BYTES
@@ -55,6 +61,7 @@ fn layer_step(
     t: usize,
     pos: u32,
     defer_moe: bool,
+    prepped: bool,
 ) {
     let phys = m.cfg.slot_phys[slot];
     let full = m.cfg.slot_full_attn[slot];
@@ -73,7 +80,11 @@ fn layer_step(
     metal.encode_copy(enc, &m.scratch.cur_chunk, co, &sc.inp_sa, 0, N_EMBD);
 
     // ---- attention inputs: block mix (+ optional per-pass control + norms)
-    let (in_q, in_k, in_v) = if pass == 0 && phys == 0 {
+    // `prepped` = the chunked dense-prep already produced the norms and the
+    // q/k/v/rel/sink projections for every token (INK2_BATCH_DENSE).
+    let (in_q, in_k, in_v) = if prepped {
+        (&sc.in_qc, &sc.in_kc, &sc.in_vc)
+    } else if pass == 0 && phys == 0 {
         // layer 0 has no attn_res_query: raw cur feeds the norm directly.
         metal.encode_rms_norm(
             enc,
@@ -137,7 +148,7 @@ fn layer_step(
     };
 
     // ---- projections (INK2_ABLATE=proj: timing only)
-    if !m.ablate_proj {
+    if !m.ablate_proj && !prepped {
         metal.encode_matvec(enc, &layer.wq, in_q, 0, &sc.q_raw);
         metal.encode_matvec(enc, &layer.wk, in_k, 0, &sc.k0);
         metal.encode_matvec(enc, &layer.wv, in_v, 0, &sc.v0);
@@ -153,34 +164,44 @@ fn layer_step(
     } else {
         1.0
     };
+    // per-token slice of the chunked input when the batch prep ran
+    let in_off = if prepped { cur_off(t) } else { 0 };
     let (dyn_k, dyn_v) = if full {
-        metal.encode_matvec(enc, layer.attn_k_conv_proj.as_ref().unwrap(), in_k, 0, &sc.dyn_k);
-        metal.encode_matvec(enc, layer.attn_v_conv_proj.as_ref().unwrap(), in_v, 0, &sc.dyn_v);
+        metal.encode_matvec(enc, layer.attn_k_conv_proj.as_ref().unwrap(), in_k, in_off, &sc.dyn_k);
+        metal.encode_matvec(enc, layer.attn_v_conv_proj.as_ref().unwrap(), in_v, in_off, &sc.dyn_v);
         (Some((&sc.dyn_k, m.cfg.n_head_kv)), Some((&sc.dyn_v, m.cfg.n_head_kv)))
     } else {
         (None, None)
     };
     let kv_scale = if full { 1.0 / 3.0 } else { 1.0 / 5.0f32.sqrt() };
-    metal.encode_conv(enc, &sc.k0, 0, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
-    metal.encode_conv(enc, &sc.v0, 0, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
+    let (k0_buf, k0_off, v0_buf, v0_off) = if prepped {
+        (&sc.k0c, row_off(t, 1024), &sc.v0c, row_off(t, 1024))
+    } else {
+        (&sc.k0, 0, &sc.v0, 0)
+    };
+    metal.encode_conv(enc, k0_buf, k0_off, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
+    metal.encode_conv(enc, v0_buf, v0_off, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
 
     // ---- clips and V norm
-    metal.encode_q_clip(enc, &sc.q_raw, &layer.q_clip, tau, &sc.q);
-    metal.encode_k_clip(enc, &sc.k_c, &sc.k);
-    metal.encode_rms_norm_v(enc, &sc.v_c, &sc.v, m.cfg.rms_eps);
-    metal.encode_r_clip(enc, &sc.r_raw, &layer.rel_clip, tau, &sc.r);
+    let (q_raw_buf, q_raw_off) = if prepped { (&sc.qc, row_off(t, 3072)) } else { (&sc.q_raw, 0) };
+    let (r_buf, r_off) = if prepped { (&sc.rc, row_off(t, 384)) } else { (&sc.r_raw, 0) };
+    let (sinks_buf, sinks_off) = if prepped { (&sc.sinksc, row_off(t, 24)) } else { (&sc.sinks, 0) };
+    metal.encode_q_clip(enc, q_raw_buf, q_raw_off, &layer.q_clip, tau, &sc.q);
+    metal.encode_k_clip(enc, &sc.k_c, 0, &sc.k);
+    metal.encode_rms_norm_v(enc, &sc.v_c, 0, &sc.v, m.cfg.rms_eps);
+    metal.encode_r_clip(enc, r_buf, r_off, &layer.rel_clip, tau, &sc.r);
 
     // ---- KV store + rel-bias table + attention
     if !m.ablate_attn {
         let use_ring = kv.window != 0;
         metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, use_ring);
-        metal.encode_table_build(enc, &layer.rel_bias, &sc.r, &sc.sinks, &sc.table);
-        metal.encode_attn(enc, &sc.q, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, kv.window);
+        metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, sinks_buf, sinks_off, &sc.table);
+        metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, kv.window);
     }
 
     // ---- output gate, wo projection, attention post conv
     if !m.ablate_proj {
-        metal.encode_matvec(enc, &layer.attn_gate, in_q, 0, &sc.gate_logits);
+        metal.encode_matvec(enc, &layer.attn_gate, in_q, in_off, &sc.gate_logits);
         metal.encode_sigmoid_mul(enc, &sc.attn_out, &sc.gate_logits, &sc.attn_gated, Q_DIM as u32);
         metal.encode_matvec(enc, &layer.wo, &sc.attn_gated, 0, &sc.wo_out);
     }
@@ -242,6 +263,72 @@ fn layer_step(
             metal.encode_add_at(enc, &m.scratch.cur_chunk, co, &sc.ffn_conv, 0, &m.scratch.cur_chunk, co, N_EMBD);
         }
     }
+}
+
+/// Batched attention prep for a chunk (INK2_BATCH_DENSE): the block mix, the
+/// Q/K/V input norms and the q/k/v/rel/sink projections run once for all chunk
+/// tokens instead of once per token. Only pass 0 is batched; the looped passes
+/// still use the per-token path because their control gates are per token.
+fn layer_attn_prep_chunk(
+    enc: &ComputeCommandEncoderRef,
+    m: &mut Inkling2GpuModel,
+    slot: usize,
+    ip: usize,
+    pass: usize,
+    n: usize,
+) -> bool {
+    let phys = m.cfg.slot_phys[slot];
+    let full = m.cfg.slot_full_attn[slot];
+    let layer = &m.layers[phys];
+    let metal = m.metal.clone();
+    let nq = layer.attn_res_nq;
+    let n_blocks = m.n_blocks_chunk[0];
+
+    if pass == 0 && phys == 0 {
+        // layer 0 has no attn_res_query: normalise the residual stream directly
+        metal.encode_rms_norm_rows(enc, &m.scratch.cur_chunk, layer.attn_norm.as_ref().unwrap(), &m.scratch.in_qc, n as u32, N_EMBD, m.cfg.rms_eps, N_EMBD, 0, N_EMBD);
+        metal.encode_copy(enc, &m.scratch.in_qc, 0, &m.scratch.in_kc, 0, (n as u32) * N_EMBD);
+        metal.encode_copy(enc, &m.scratch.in_qc, 0, &m.scratch.in_vc, 0, (n as u32) * N_EMBD);
+    } else {
+        metal.encode_mix(
+            enc,
+            &m.scratch.blocks_chunk,
+            0,
+            n_blocks,
+            &m.scratch.cur_chunk,
+            0,
+            layer.attn_res_query.as_ref().unwrap(),
+            &m.scratch.attn_in_c,
+            nq,
+            n as u32,
+            4 * N_EMBD,
+            N_EMBD,
+        );
+        if full {
+            // [n][3][2304]: normalise each of the three query rows
+            for (j, (wgt, out)) in [
+                (layer.q_inp_norm.as_ref().unwrap(), &m.scratch.in_qc),
+                (layer.k_inp_norm.as_ref().unwrap(), &m.scratch.in_kc),
+                (layer.v_inp_norm.as_ref().unwrap(), &m.scratch.in_vc),
+            ]
+            .iter()
+            .enumerate()
+            {
+                metal.encode_rms_norm_rows(enc, &m.scratch.attn_in_c, wgt, out, n as u32, N_EMBD, m.cfg.rms_eps, 3 * N_EMBD, (j as u32) * N_EMBD, N_EMBD);
+            }
+        } else {
+            metal.encode_rms_norm_rows(enc, &m.scratch.attn_in_c, layer.attn_norm.as_ref().unwrap(), &m.scratch.in_qc, n as u32, N_EMBD, m.cfg.rms_eps, N_EMBD, 0, N_EMBD);
+            metal.encode_copy(enc, &m.scratch.in_qc, 0, &m.scratch.in_kc, 0, (n as u32) * N_EMBD);
+            metal.encode_copy(enc, &m.scratch.in_qc, 0, &m.scratch.in_vc, 0, (n as u32) * N_EMBD);
+        }
+    }
+    metal.encode_mul_mm(enc, &layer.wq, &m.scratch.in_qc, &m.scratch.qc, n as u32);
+    metal.encode_mul_mm(enc, &layer.wk, &m.scratch.in_kc, &m.scratch.k0c, n as u32);
+    metal.encode_mul_mm(enc, &layer.wv, &m.scratch.in_vc, &m.scratch.v0c, n as u32);
+    metal.encode_mul_mm(enc, &layer.attn_rel, &m.scratch.in_qc, &m.scratch.rc, n as u32);
+    metal.encode_mul_mm(enc, &layer.attn_sink_proj, &m.scratch.in_qc, &m.scratch.sinksc, n as u32);
+    let _ = ip;
+    true
 }
 
 /// Batched MoE for every chunk token of one layer: build the per-expert buckets
@@ -307,9 +394,16 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     }
 
     // prelude, one layer at a time across the chunk
+    // INK2_BATCH_DENSE=2 batches SWA layers only (isolates the 3-norm path)
+    let batch_swa_only = std::env::var("INK2_BATCH_DENSE").as_deref() == Ok("2");
+    let batch_dense = m.batch_dense && n > 1;
     for slot in 0..m.cfg.loop_start {
+        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[slot]);
+        if prep {
+            layer_attn_prep_chunk(enc, m, slot, slot, 0, n);
+        }
         for t in 0..n {
-            layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+            layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
         }
         if m.moe_gemm && n > 1 {
             layer_moe_chunk(enc, m, slot, n);
@@ -324,8 +418,12 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
 
     // pass 0 over the core
     for ip in m.cfg.loop_start..m.cfg.loop_end {
+        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[ip]);
+        if prep {
+            layer_attn_prep_chunk(enc, m, ip, ip, 0, n);
+        }
         for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
         }
         if m.moe_gemm && n > 1 {
             layer_moe_chunk(enc, m, ip, n);
@@ -349,7 +447,7 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
                 + (ip - m.cfg.loop_start);
             for t in 0..n {
                 encode_messages(enc, m, ip, t);
-                layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, m.moe_gemm && n > 1);
+                layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, m.moe_gemm && n > 1, false);
             }
         if m.moe_gemm && n > 1 {
             layer_moe_chunk(enc, m, slot, n);
@@ -362,8 +460,12 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
 
     // final block
     for ip in m.cfg.loop_end..m.cfg.n_layer {
+        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[ip]);
+        if prep {
+            layer_attn_prep_chunk(enc, m, ip, ip, 0, n);
+        }
         for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
         }
         if m.moe_gemm && n > 1 {
             layer_moe_chunk(enc, m, ip, n);

@@ -1920,7 +1920,9 @@ kernel void ink2_rms_norm_rows(
     device float *out [[buffer(2)]],
     constant uint &n [[buffer(3)]],
     constant float &eps [[buffer(4)]],
-    constant uint &stride [[buffer(5)]],
+    constant uint &in_stride [[buffer(5)]],
+    constant uint &in_off [[buffer(6)]],
+    constant uint &out_stride [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1928,8 +1930,8 @@ kernel void ink2_rms_norm_rows(
 {
     threadgroup float invv[1];
     threadgroup float partial[8];
-    device const float *xr = x + (size_t)row * stride;
-    device float *outr = out + (size_t)row * stride;
+    device const float *xr = x + in_off + (size_t)row * in_stride;
+    device float *outr = out + (size_t)row * out_stride;
     float ss = 0.0f;
     for (uint i = tid; i < n; i += 256) ss += xr[i] * xr[i];
     float s = simd_sum(ss);

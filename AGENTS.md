@@ -647,3 +647,48 @@ must come down in the same pass, or a 2x MoE win stays hidden.
 Kept in the tree because the pieces are verified and reusable: the bucketing,
 the 16-value dequantisers and `[A5]` are exactly the scaffolding the register
 version needs.
+
+### E31. Why P1/P4a were neutral: the tiled GEMM is compute-bound, not IO-bound
+
+P0 (benchmark harness), P1 (tiled dense GEMM), P4a (row-batched mix/norm) and
+the wiring of the chunked dense prep all landed and are exact ([A6] 1e-7,
+[A9] 0.0, [C1] 1.6e-3), but prefill did not improve:
+
+| prefill, 376-token prompt | tok/s |
+|---|---|
+| default (per-token) | 9.6 |
+| chunked + batched dense, chunk 8 | 9.3 |
+| chunked + batched dense, chunk 16 | 9.3 |
+
+`--ink2-mm-bench` isolates the reason (layer-0 wq, Q6_K, 3072 x 2304):
+
+| tokens | mul_mm ms/token | matvec ms/token | ratio |
+|---:|---:|---:|---:|
+| 1 | 1.42 | 0.36 | 3.93 |
+| 4 | 0.17 | 0.13 | 1.33 |
+| 8 | 0.11 | 0.11 | 1.02 |
+| 16 | 0.09 | 0.09 | 0.99 |
+
+The tiled kernel reads the weights ~8x less often, yet per-token time is
+**identical** — so it is not limited by weight traffic at all. It executes
+8 x 3072 x 2304 MACs in ~1.46 ms = ~38 GFLOP/s, while a scalar loop that reads
+one float from threadgroup memory per FMA can reach only a few hundred
+GFLOP/s at best. The saving is spent on an 8x slower compute loop.
+
+Therefore the tiled GEMM needs what llama.cpp's `kernel_mul_mm` has and mine
+does not: **vectorised tiles and `simdgroup_matrix` MMA** (`simdgroup_half8x8`),
+not a scalar inner loop. The plan's own fallback applies - port `mul_mm`
+wholesale rather than iterate on the scalar version:
+
+1. dequantise the tile into `half` (not float) threadgroup memory,
+2. load `simdgroup_half8x8` fragments,
+3. `simdgroup_multiply_accumulate` for the 8x8 tiles (a 32x32 or 64x64 output
+   tile per threadgroup with 4 simdgroups),
+4. vectorised (float4/half4) remainder path for partial tiles.
+
+Same conclusion for the expert GEMM (E30): both designs die on scalar compute,
+not on memory. That single change is the gate for P1, P2 and P3.
+
+Measured helpers that are reusable and verified: `deq32_*` (32-value index math
+for all seven dense formats), `[A6]`/`[A9]` crosschecks, the GPU bucketing, the
+`mul_mm` harness in `--ink2-mm-bench`, and the paired `tools/ink2_bench.py`.

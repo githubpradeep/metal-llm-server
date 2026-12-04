@@ -127,6 +127,13 @@ comparisons invalid. Replace it with GPU timing.
 **Exit:** one command produces an apples-to-apples baseline and per-phase
 breakdown. All later numbers use it.
 
+> **Status (2026-12-04):** P0, P1's kernel and P4a are implemented and exact,
+> but measured neutral: the tiled GEMM executes a scalar inner loop at
+> ~38 GFLOP/s, so the 8x weight saving is spent on an 8x slower compute loop
+> (`--ink2-mm-bench`; AGENTS.md E31). **The gate for P1/P2/P3 is a vectorised
+> MMA tile (`simdgroup_half8x8`) instead of scalar FMA** - port
+> `kernel_mul_mm` wholesale per the fallback below.
+
 > **Ordering correction (2026-12-04, after implementing P1's kernel):** the
 > dense GEMM consumes `[S][K]` activation tiles, but the attention inputs are
 > still produced one token at a time (mix + rms_norm per token). Wiring P1

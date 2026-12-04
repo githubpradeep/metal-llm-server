@@ -462,6 +462,8 @@ impl InkMetal {
         n: u32,
         eps: f32,
         stride: u32,
+        in_off: u32,
+        out_stride: u32,
     ) {
         enc.set_compute_pipeline_state(&self.rms_norm_rows);
         enc.set_buffer(0, Some(x), 0);
@@ -470,14 +472,16 @@ impl InkMetal {
         enc.set_bytes(3, 4, &n as *const u32 as *const _);
         enc.set_bytes(4, 4, &eps as *const f32 as *const _);
         enc.set_bytes(5, 4, &stride as *const u32 as *const _);
+        enc.set_bytes(6, 4, &in_off as *const u32 as *const _);
+        enc.set_bytes(7, 4, &out_stride as *const u32 as *const _);
         let tg = MTLSize { width: n_rows as u64, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
 
-    pub fn encode_rms_norm_v(&self, enc: &ComputeCommandEncoderRef, v: &Buffer, out: &Buffer, eps: f32) {
+    pub fn encode_rms_norm_v(&self, enc: &ComputeCommandEncoderRef, v: &Buffer, v_off: u64, out: &Buffer, eps: f32) {
                 enc.set_compute_pipeline_state(&self.rms_norm_v);
-        enc.set_buffer(0, Some(v), 0);
+        enc.set_buffer(0, Some(v), v_off);
         enc.set_buffer(1, Some(out), 0);
         enc.set_bytes(2, 4, &eps as *const f32 as *const _);
         let tg = MTLSize { width: 8, height: 1, depth: 1 };
@@ -489,12 +493,13 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         q: &Buffer,
+        q_off: u64,
         qc: &Buffer,
         tau: f32,
         out: &Buffer,
     ) {
                 enc.set_compute_pipeline_state(&self.q_clip);
-        enc.set_buffer(0, Some(q), 0);
+        enc.set_buffer(0, Some(q), q_off);
         enc.set_buffer(1, Some(qc), 0);
         enc.set_bytes(2, 4, &tau as *const f32 as *const _);
         enc.set_buffer(3, Some(out), 0);
@@ -503,9 +508,9 @@ impl InkMetal {
         enc.dispatch_thread_groups(tg, th);
     }
 
-    pub fn encode_k_clip(&self, enc: &ComputeCommandEncoderRef, k: &Buffer, out: &Buffer) {
+    pub fn encode_k_clip(&self, enc: &ComputeCommandEncoderRef, k: &Buffer, k_off: u64, out: &Buffer) {
                 enc.set_compute_pipeline_state(&self.k_clip);
-        enc.set_buffer(0, Some(k), 0);
+        enc.set_buffer(0, Some(k), k_off);
         enc.set_buffer(1, Some(out), 0);
         let tg = MTLSize { width: 8, height: 1, depth: 1 };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
@@ -516,12 +521,13 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         r: &Buffer,
+        r_off: u64,
         rc: &Buffer,
         tau: f32,
         out: &Buffer,
     ) {
                 enc.set_compute_pipeline_state(&self.r_clip);
-        enc.set_buffer(0, Some(r), 0);
+        enc.set_buffer(0, Some(r), r_off);
         enc.set_buffer(1, Some(rc), 0);
         enc.set_bytes(2, 4, &tau as *const f32 as *const _);
         enc.set_buffer(3, Some(out), 0);
@@ -602,13 +608,15 @@ impl InkMetal {
         enc: &ComputeCommandEncoderRef,
         rel_bias: &Buffer,
         r: &Buffer,
+        r_off: u64,
         sinks: &Buffer,
+        sinks_off: u64,
         table: &Buffer,
     ) {
                 enc.set_compute_pipeline_state(&self.table_build);
         enc.set_buffer(0, Some(rel_bias), 0);
-        enc.set_buffer(1, Some(r), 0);
-        enc.set_buffer(2, Some(sinks), 0);
+        enc.set_buffer(1, Some(r), r_off);
+        enc.set_buffer(2, Some(sinks), sinks_off);
         enc.set_buffer(3, Some(table), 0);
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
@@ -620,6 +628,7 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         q: &Buffer,
+        q_off: u64,
         k_cache: &Buffer,
         v_cache: &Buffer,
         table: &Buffer,
@@ -629,7 +638,7 @@ impl InkMetal {
         window: u32,
     ) {
                 enc.set_compute_pipeline_state(&self.attn_decode);
-        enc.set_buffer(0, Some(q), 0);
+        enc.set_buffer(0, Some(q), q_off);
         enc.set_buffer(1, Some(k_cache), 0);
         enc.set_buffer(2, Some(v_cache), 0);
         enc.set_buffer(3, Some(table), 0);
