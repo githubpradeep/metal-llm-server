@@ -416,6 +416,8 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
 | Engine overview | [`docs/01_engine_overview.md`](docs/01_engine_overview.md) |
 | Decode path | [`docs/02_decode_path.md`](docs/02_decode_path.md) |
 | A4B MoE deep dive | [`docs/09_gemma4_moe.md`](docs/09_gemma4_moe.md) |
+| Inkling 2 Mini perf notes | [`docs/11_inkling2_perf.md`](docs/11_inkling2_perf.md) |
+| Inkling 2 Mini parity plan (vs llama.cpp) | [`docs/12_inkling2_parity_plan.md`](docs/12_inkling2_parity_plan.md) |
 
 ---
 
@@ -434,7 +436,9 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
   llama.cpp's ~14 / ~33 on the same GGUF. Prefill is batched (8 tokens per
   chunk), but the routed experts are instruction-bound rather than
   bandwidth-bound, so batching alone only buys ~9%; closing the rest needs a
-  grouped expert GEMM. Correctness is checked by `--inkling2-test`.
+  grouped expert GEMM. Correctness is checked by `--inkling2-test`; the
+  measured comparison against llama.cpp and the plan to close it live in
+  [`docs/12_inkling2_parity_plan.md`](docs/12_inkling2_parity_plan.md).
 
 ---
 

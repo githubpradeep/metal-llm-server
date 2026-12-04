@@ -24,6 +24,50 @@ Correctness is non-negotiable: all existing checks stay green
 per-token logits within 0.02, and the first 30 greedy tokens except the known
 0.029-logit tie).
 
+## 1b. Status vs llama.cpp today
+
+### Correctness — already at parity
+
+| check | result |
+|---|---|
+| tokenizer vs `llama-tokenize` (23 tricky strings) | exact |
+| chat prompt tokenisation | identical 28 tokens |
+| logits at the first content token | 7/8 of llama.cpp's top-8; top-1 within 0.004 |
+| greedy continuation | 30 tokens identical, then a 0.029-logit tie (llama.cpp's own margin there is 0.029) |
+| kernel checks (`[A1] [A2] [A4] [A5]`) | exact vs CPU dequant, 1e-6 or better |
+| chunked vs per-token prefill (`[C1]`) | 1.3e-3 on logits (summation order only) |
+
+So the engine is behaviourally equivalent on this GGUF; the gap is speed only.
+
+### Operational differences
+
+| | llama-sinks | llama.cpp |
+|---|---|---|
+| load time | ~3.7 s (F16 LM-head conversion) | ~1 s (mmap only) |
+| extra resident RAM | +0.92 GB (F16 LM head) | none |
+| serving | serial, one request at a time | continuous batching, multi-slot |
+| GGUF variants | UD-IQ2_XXS only | any (incl. `Mainline_Support/`) |
+| speculative decoding | none for this arch | MTP-less, but batching helps throughput |
+
+The F16 LM head is a deliberate trade: it removed 22 ms/token of lookup-bound
+dequantisation. If RAM pressure matters, a Q8_0 head halves it at ~2x the time
+of F16 (still ~4x better than IQ4_XS).
+
+### Where the remaining decode time sits (measured)
+
+| component | now | note |
+|---|---:|---|
+| routed experts | ~55 ms | ~15 GB/s; lookup-bound, llama.cpp pays the same cost |
+| dense projections | ~19 ms | llama.cpp uses int8xint8 dot after quantising activations |
+| small ops (norms, mix, control, convs) | ~13 ms | per-token dispatches that batching can amortise |
+| attention | ~3 ms | fine at short context |
+| LM head | ~5 ms | F16, streaming |
+| **total** | **~95 ms** | vs llama.cpp ~60 ms |
+
+Prefill is a different problem: our cost is flat per prompt token (~96 ms) while
+llama.cpp's falls as its tiles fill (8.6 ms/token at 376 tokens). That is the
+tiled-GEMM work in P1-P2, not a kernel micro-optimisation.
+
 ## 2. Why the plan is this shape
 
 The last experiments ruled out cache residency (+9%), encoder count (0%), and
