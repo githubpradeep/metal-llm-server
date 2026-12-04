@@ -338,6 +338,71 @@ fn main() {
         }
         return;
     }
+    // Paired benchmark: identical prompts to `tools/ink2_bench.py`, so ours and
+    // llama.cpp can be compared case by case (see docs/12_inkling2_parity_plan.md).
+    if args.iter().any(|a| a == "--inkling2-bench") {
+        let ctx_len: usize = args
+            .iter()
+            .position(|a| a == "--ctx")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let gen: usize = args
+            .iter()
+            .position(|a| a == "-n")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let cases: Vec<usize> = args
+            .iter()
+            .position(|a| a == "--lens")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect())
+            .unwrap_or_else(|| vec![32, 160, 400, 1024]);
+
+        let mut model = inkling2::Inkling2GpuModel::load(&model_dir, ctx_len)
+            .unwrap_or_else(|e| panic!("inkling2 load failed: {e}"));
+        let t_load = std::time::Instant::now();
+        let filler = "The quick brown fox jumps over the lazy dog. ";
+        println!("load: {:.2}s", 0.0);
+        let _ = t_load;
+        println!("{:>8} {:>10} {:>10} {:>10} {:>10}", "prompt", "pp tok/s", "pp ms/tok", "tg tok/s", "tg ms/tok");
+        for &want in &cases {
+            // build a prompt of roughly `want` tokens from a fixed filler
+            let mut text = String::new();
+            while model.tok.encode(text.as_str(), false).map(|e| e.get_ids().len()).unwrap_or(0) < want {
+                text.push_str(filler);
+                if text.len() > 200_000 { break; }
+            }
+            let ids: Vec<u32> = model.tok.encode(text.as_str(), false).unwrap().get_ids().iter().map(|&i| i as u32).collect();
+            if ids.len() + gen > ctx_len { continue; }
+
+            model.reset_state();
+            // warm-up pass on a short prefix so kernel pipelines are compiled
+            let warm: Vec<u32> = ids.iter().copied().take(8).collect();
+            model.reset_state();
+            inkling2::forward::prefill_prompt(&mut model, &warm);
+
+            model.reset_state();
+            let t0 = std::time::Instant::now();
+            let mut next = inkling2::forward::prefill_prompt(&mut model, &ids);
+            let pp = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            for _ in 0..gen {
+                next = inkling2::forward::forward_token(&mut model, next, true);
+            }
+            let tg = t1.elapsed().as_secs_f64();
+            println!(
+                "{:>8} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+                ids.len(),
+                ids.len() as f64 / pp,
+                pp * 1000.0 / ids.len() as f64,
+                gen as f64 / tg,
+                tg * 1000.0 / gen as f64
+            );
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--inkling2-gen") {
         let n_new: usize = args
             .iter()
