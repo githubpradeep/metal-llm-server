@@ -27,9 +27,11 @@ const Q_DIM: usize = 3072;
 
 /// Tokens advanced per prefill chunk (also the depth of the multi-token
 /// scratch buffers, see `InkScratch::CHUNK`).
-pub const CHUNK: usize = 16;
+pub const CHUNK: usize = 32;
 
 const CUR_BYTES: u64 = N_EMBD as u64 * 4;
+/// Bucket capacity per expert (matches the shader's MAXT).
+pub const MAXT: u32 = 64;
 const BLOCKS_BYTES: u64 = 4 * CUR_BYTES;
 
 #[inline]
@@ -52,6 +54,7 @@ fn layer_step(
     pass: usize,
     t: usize,
     pos: u32,
+    defer_moe: bool,
 ) {
     let phys = m.cfg.slot_phys[slot];
     let full = m.cfg.slot_full_attn[slot];
@@ -78,6 +81,7 @@ fn layer_step(
             co,
             layer.attn_norm.as_ref().unwrap(),
             &sc.in_qn,
+            0,
             N_EMBD,
             m.cfg.rms_eps,
         );
@@ -98,12 +102,12 @@ fn layer_step(
         if pass == 0 {
             if full {
                 let row = |j: u64| j * CUR_BYTES;
-                metal.encode_rms_norm(enc, &sc.attn_in, row(0), layer.q_inp_norm.as_ref().unwrap(), &sc.in_qn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.attn_in, row(1), layer.k_inp_norm.as_ref().unwrap(), &sc.in_kn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.attn_in, row(2), layer.v_inp_norm.as_ref().unwrap(), &sc.in_vn, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.attn_in, row(0), layer.q_inp_norm.as_ref().unwrap(), &sc.in_qn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.attn_in, row(1), layer.k_inp_norm.as_ref().unwrap(), &sc.in_kn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.attn_in, row(2), layer.v_inp_norm.as_ref().unwrap(), &sc.in_vn, 0, N_EMBD, m.cfg.rms_eps);
                 (&sc.in_qn, &sc.in_kn, &sc.in_vn)
             } else {
-                metal.encode_rms_norm(enc, &sc.attn_in, 0, layer.attn_norm.as_ref().unwrap(), &sc.in_qn, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.attn_in, 0, layer.attn_norm.as_ref().unwrap(), &sc.in_qn, 0, N_EMBD, m.cfg.rms_eps);
                 (&sc.in_qn, &sc.in_qn, &sc.in_qn)
             }
         } else {
@@ -116,14 +120,14 @@ fn layer_step(
             metal.encode_control(enc, &sc.attn_in, coff(1), &sc.msg, row(1), &ctrl[1].down, &ctrl[1].gain, &ctrl[1].forget, &sc.in_kn);
             metal.encode_control(enc, &sc.attn_in, coff(2), &sc.msg, row(2), &ctrl[2].down, &ctrl[2].gain, &ctrl[2].forget, &sc.in_vn);
             if full {
-                metal.encode_rms_norm(enc, &sc.in_qn, 0, layer.q_inp_norm.as_ref().unwrap(), &sc.in_qn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.in_kn, 0, layer.k_inp_norm.as_ref().unwrap(), &sc.in_kn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.in_vn, 0, layer.v_inp_norm.as_ref().unwrap(), &sc.in_vn, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_qn, 0, layer.q_inp_norm.as_ref().unwrap(), &sc.in_qn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_kn, 0, layer.k_inp_norm.as_ref().unwrap(), &sc.in_kn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_vn, 0, layer.v_inp_norm.as_ref().unwrap(), &sc.in_vn, 0, N_EMBD, m.cfg.rms_eps);
             } else {
                 let norm = layer.attn_norm.as_ref().unwrap();
-                metal.encode_rms_norm(enc, &sc.in_qn, 0, norm, &sc.in_qn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.in_kn, 0, norm, &sc.in_kn, N_EMBD, m.cfg.rms_eps);
-                metal.encode_rms_norm(enc, &sc.in_vn, 0, norm, &sc.in_vn, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_qn, 0, norm, &sc.in_qn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_kn, 0, norm, &sc.in_kn, 0, N_EMBD, m.cfg.rms_eps);
+                metal.encode_rms_norm(enc, &sc.in_vn, 0, norm, &sc.in_vn, 0, N_EMBD, m.cfg.rms_eps);
             }
             (&sc.in_qn, &sc.in_kn, &sc.in_vn)
         }
@@ -154,8 +158,8 @@ fn layer_step(
         (None, None)
     };
     let kv_scale = if full { 1.0 / 3.0 } else { 1.0 / 5.0f32.sqrt() };
-    metal.encode_conv(enc, &sc.k0, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
-    metal.encode_conv(enc, &sc.v0, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
+    metal.encode_conv(enc, &sc.k0, 0, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
+    metal.encode_conv(enc, &sc.v0, 0, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
 
     // ---- clips and V norm
     metal.encode_q_clip(enc, &sc.q_raw, &layer.q_clip, tau, &sc.q);
@@ -178,7 +182,7 @@ fn layer_step(
         metal.encode_matvec(enc, &layer.wo, &sc.attn_gated, 0, &sc.wo_out);
     }
     let post_scale = 1.0 / 5.0f32.sqrt();
-    metal.encode_conv(enc, &sc.wo_out, &layer.attn_post_conv, None, conv_state, &sc.wo_conv, m.cfg.n_embd, m.cfg.conv_attn_post(), post_scale);
+    metal.encode_conv(enc, &sc.wo_out, 0, &layer.attn_post_conv, None, conv_state, &sc.wo_conv, m.cfg.n_embd, m.cfg.conv_attn_post(), post_scale);
 
     // ---- block-start push or residual add
     if is_block_start {
@@ -200,23 +204,65 @@ fn layer_step(
             let ctrl = layer.ctrl.as_ref().unwrap();
             metal.encode_control(enc, &sc.ffn_in, 0, &sc.msg, 3 * CUR_BYTES, &ctrl[3].down, &ctrl[3].gain, &ctrl[3].forget, &sc.ffn_in);
         }
-        metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.ffn_normed, N_EMBD, m.cfg.rms_eps);
-        if !m.ablate_proj {
-            metal.encode_router(enc, &sc.ffn_normed, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, &sc.router_wts, m.cfg.expert_weights_scale);
-        }
-        // INK2_ABLATE=moe skips the experts (timing only).
-        if m.ablate_moe {
-            metal.encode_zero(enc, &sc.ffn_out, N_EMBD);
+        if defer_moe {
+            // Chunked prefill: normalise into the per-token MoE input buffer and
+            // route here; the experts for the whole chunk run as one grouped
+            // GEMM after every token of this layer has been prepared.
+            metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.x_moe, cur_off(t), N_EMBD, m.cfg.rms_eps);
+            metal.encode_router(
+                enc,
+                &sc.x_moe,
+                cur_off(t),
+                &layer.ffn_gate_inp,
+                &layer.exp_probs_b,
+                &sc.ids_moe,
+                (t * 8 * 4) as u64,
+                &sc.wts_moe,
+                (t * 8 * 4) as u64,
+                m.cfg.expert_weights_scale,
+            );
         } else {
-            let gu_scale = layer.gate_up_scale.as_ref().unwrap_or(&metal.ones_128);
-            let dn_scale = layer.down_scale.as_ref().unwrap_or(&metal.ones_128);
-            metal.encode_moe_gate_up(enc, &layer.gate_up, &sc.ffn_normed, &sc.router_ids, gu_scale, &sc.h);
-            metal.encode_moe_down(enc, &layer.down, &sc.h, &sc.router_ids, dn_scale, &sc.per_expert);
-            metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD);
+            metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.ffn_normed, 0, N_EMBD, m.cfg.rms_eps);
+            if !m.ablate_proj {
+                metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale);
+            }
+            if m.ablate_moe {
+                metal.encode_zero(enc, &sc.ffn_out, N_EMBD);
+            } else {
+                let gu_scale = layer.gate_up_scale.as_ref().unwrap_or(&metal.ones_128);
+                let dn_scale = layer.down_scale.as_ref().unwrap_or(&metal.ones_128);
+                metal.encode_moe_gate_up(enc, &layer.gate_up, &sc.ffn_normed, &sc.router_ids, gu_scale, &sc.h);
+                metal.encode_moe_down(enc, &layer.down, &sc.h, &sc.router_ids, dn_scale, &sc.per_expert);
+                metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD);
+            }
+            metal.encode_conv(enc, &sc.ffn_out, 0, &layer.ffn_post_conv, None, conv_state, &sc.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
+            metal.encode_add_at(enc, &m.scratch.cur_chunk, co, &sc.ffn_conv, 0, &m.scratch.cur_chunk, co, N_EMBD);
         }
-        metal.encode_conv(enc, &sc.ffn_out, &layer.ffn_post_conv, None, conv_state, &sc.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
-        metal.encode_add_at(enc, &m.scratch.cur_chunk, co, &sc.ffn_conv, 0, &m.scratch.cur_chunk, co, N_EMBD);
     }
+}
+
+/// Batched MoE for every chunk token of one layer: build the per-expert buckets
+/// on the GPU, run the grouped GEMMs, then reduce over the routing slots.
+fn layer_moe_chunk(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, slot: usize, n: usize) {
+    let metal = m.metal.clone();
+    let layer = &m.layers[m.cfg.slot_phys[slot]];
+    let gu_scale = layer.gate_up_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
+    let dn_scale = layer.down_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
+    metal.encode_zero(enc, &m.scratch.bucket_n, 128);
+    metal.encode_moe_bucket(enc, &m.scratch.ids_moe, n as u32, &m.scratch.bucket_ids, &m.scratch.bucket_n, MAXT);
+    metal.encode_moe_gemm_up(enc, &layer.gate_up, &m.scratch.x_moe, &m.scratch.bucket_ids, &m.scratch.bucket_n, &gu_scale, &m.scratch.h_moe);
+    metal.encode_moe_gemm_down(enc, &layer.down, &m.scratch.h_moe, &m.scratch.bucket_ids, &m.scratch.bucket_n, &dn_scale, &m.scratch.out_moe);
+    metal.encode_moe_reduce_slots(enc, &m.scratch.out_moe, &m.scratch.wts_moe, &m.scratch.out_moe_reduced, n as u32);
+}
+
+/// Finish one token after the batched MoE: FFN post-conv and residual add.
+fn layer_ffn_finish(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, slot: usize, t: usize) {
+    let metal = m.metal.clone();
+    let layer = &m.layers[m.cfg.slot_phys[slot]];
+    let post_scale = 1.0 / 5.0f32.sqrt();
+    let co = cur_off(t);
+    metal.encode_conv(enc, &m.scratch.out_moe_reduced, cur_off(t), &layer.ffn_post_conv, None, &m.conv_state[slot], &m.scratch.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
+    metal.encode_add_at(enc, &m.scratch.cur_chunk, co, &m.scratch.ffn_conv, 0, &m.scratch.cur_chunk, co, N_EMBD);
 }
 
 /// The per-pass message mix for chunk token `t`: mix(bank, bank_out) -> msg[4].
@@ -257,7 +303,13 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     // prelude, one layer at a time across the chunk
     for slot in 0..m.cfg.loop_start {
         for t in 0..n {
-            layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32);
+            layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+        }
+        if m.moe_gemm && n > 1 {
+            layer_moe_chunk(enc, m, slot, n);
+            for t in 0..n {
+                layer_ffn_finish(enc, m, slot, t);
+            }
         }
     }
     for t in 0..n {
@@ -267,7 +319,13 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     // pass 0 over the core
     for ip in m.cfg.loop_start..m.cfg.loop_end {
         for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32);
+            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+        }
+        if m.moe_gemm && n > 1 {
+            layer_moe_chunk(enc, m, ip, n);
+            for t in 0..n {
+                layer_ffn_finish(enc, m, ip, t);
+            }
         }
     }
 
@@ -285,15 +343,27 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
                 + (ip - m.cfg.loop_start);
             for t in 0..n {
                 encode_messages(enc, m, ip, t);
-                layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32);
+                layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, m.moe_gemm && n > 1);
             }
+        if m.moe_gemm && n > 1 {
+            layer_moe_chunk(enc, m, slot, n);
+            for t in 0..n {
+                layer_ffn_finish(enc, m, slot, t);
+            }
+        }
         }
     }
 
     // final block
     for ip in m.cfg.loop_end..m.cfg.n_layer {
         for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32);
+            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1);
+        }
+        if m.moe_gemm && n > 1 {
+            layer_moe_chunk(enc, m, ip, n);
+            for t in 0..n {
+                layer_ffn_finish(enc, m, ip, t);
+            }
         }
     }
 
@@ -319,7 +389,7 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
         &m.scratch.final_normed,
         1,
     );
-    metal.encode_rms_norm(enc, &m.scratch.final_normed, 0, &m.output_norm, &m.scratch.final_normed, N_EMBD, m.cfg.rms_eps);
+    metal.encode_rms_norm(enc, &m.scratch.final_normed, 0, &m.output_norm, &m.scratch.final_normed, 0, N_EMBD, m.cfg.rms_eps);
     if m.ablate_head {
         metal.encode_zero(enc, &m.scratch.logits, m.cfg.vocab_unpadded as u32);
     } else {
@@ -341,88 +411,6 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     } else {
         t as u32
     }
-}
-
-/// Test-only: like `forward_chunk` but commits after every layer application and
-/// returns, for each chunk token, the residual stream after each application.
-/// Comparing chunk = 1 against chunk = k localizes cross-token contamination.
-pub fn forward_chunk_traced(m: &mut Inkling2GpuModel, tokens: &[u32]) -> Vec<Vec<Vec<f32>>> {
-    let n = tokens.len();
-    let metal = m.metal.clone();
-    let pos0 = m.pos;
-    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n];
-    let snap = |m: &Inkling2GpuModel, out: &mut Vec<Vec<Vec<f32>>>, t: usize| {
-        {
-            let v = unsafe {
-                std::slice::from_raw_parts(
-                    (m.scratch.cur_chunk.contents() as *const u8).add(cur_off(t) as usize) as *const f32,
-                    N_EMBD as usize,
-                )
-            };
-            out[t].push(v.to_vec());
-        }
-    };
-    {
-        let cb = metal.queue.new_command_buffer();
-        let enc = metal.new_encoder(cb);
-        for (t, &tok) in tokens.iter().enumerate() {
-            metal.encode_embed(enc, tok, &m.token_embd, &m.tok_norm, &m.scratch.cur_chunk, cur_off(t));
-            m.n_blocks_chunk[t] = 0;
-        }
-        enc.end_encoding();
-        cb.commit();
-        cb.wait_until_completed();
-    }
-    let mut run = |m: &mut Inkling2GpuModel, f: &dyn Fn(&ComputeCommandEncoderRef, &mut Inkling2GpuModel)| {
-        let metal = m.metal.clone();
-        let cb = metal.queue.new_command_buffer();
-        let enc = metal.new_encoder(cb);
-        f(enc, m);
-        enc.end_encoding();
-        cb.commit();
-        cb.wait_until_completed();
-    };
-    for slot in 0..m.cfg.loop_start {
-        for t in 0..n {
-            run(m, &|enc, m| layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32));
-            snap(m, &mut out, t);
-        }
-    }
-    for t in 0..n {
-        run(m, &|enc, m| metal.encode_copy(enc, &m.scratch.cur_chunk, cur_off(t), &m.scratch.prelude_chunk, cur_off(t), N_EMBD));
-    }
-    for ip in m.cfg.loop_start..m.cfg.loop_end {
-        for t in 0..n {
-            run(m, &|enc, m| layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32));
-            snap(m, &mut out, t);
-        }
-    }
-    for pass in 1..m.cfg.loop_count {
-        for t in 0..n {
-            run(m, &|enc, m| {
-                metal.encode_copy(enc, &m.scratch.blocks_chunk, blocks_off(t) + 2 * CUR_BYTES, &m.scratch.bank_chunk, cur_off(t), N_EMBD);
-                metal.encode_copy(enc, &m.scratch.cur_chunk, cur_off(t), &m.scratch.bank_out_chunk, cur_off(t), N_EMBD);
-                metal.encode_copy(enc, &m.scratch.prelude_chunk, cur_off(t), &m.scratch.cur_chunk, cur_off(t), N_EMBD);
-                m.n_blocks_chunk[t] = 1;
-            });
-        }
-        for ip in m.cfg.loop_start..m.cfg.loop_end {
-            let slot = m.cfg.n_layer + (pass - 1) * (m.cfg.loop_end - m.cfg.loop_start) + (ip - m.cfg.loop_start);
-            for t in 0..n {
-                run(m, &|enc, m| encode_messages(enc, m, ip, t));
-                run(m, &|enc, m| layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32));
-                snap(m, &mut out, t);
-            }
-        }
-    }
-    for ip in m.cfg.loop_end..m.cfg.n_layer {
-        for t in 0..n {
-            run(m, &|enc, m| layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32));
-            snap(m, &mut out, t);
-        }
-    }
-    m.pos += n as u32;
-    out
 }
 
 /// Single-token step (decode).

@@ -82,6 +82,16 @@ pub struct InkScratch {
     pub prelude_chunk: Buffer,  // [CHUNK][2304]
     pub bank_chunk: Buffer,     // [CHUNK][2304]
     pub bank_out_chunk: Buffer, // [CHUNK][2304]
+    // Grouped-expert (prefill) scratch: one slice per chunk token, plus the
+    // per-expert buckets built on the GPU by ink2_moe_bucket.
+    pub x_moe: Buffer,          // [CHUNK][2304] MoE input per token
+    pub h_moe: Buffer,          // [CHUNK][1152] gate//up output per token
+    pub out_moe: Buffer,        // [CHUNK][8][2304] down output per (token, slot)
+    pub out_moe_reduced: Buffer, // [CHUNK][2304] weighted sum over slots
+    pub ids_moe: Buffer,        // [CHUNK][8]  routing (i32)
+    pub wts_moe: Buffer,        // [CHUNK][8]  routing weights
+    pub bucket_ids: Buffer,     // [128][MAXT] token indices (i32)
+    pub bucket_n: Buffer,       // [128]
     pub cur: Buffer,            // 2304 residual stream (single-token scratch)
     pub inp_sa: Buffer,         // 2304 layer input snapshot
     pub blocks: Buffer,         // [4][2304] block-start inputs
@@ -133,6 +143,14 @@ impl InkScratch {
             prelude_chunk: f(super::forward::CHUNK * 2304),
             bank_chunk: f(super::forward::CHUNK * 2304),
             bank_out_chunk: f(super::forward::CHUNK * 2304),
+            x_moe: f(super::forward::CHUNK * 2304),
+            h_moe: f(super::forward::CHUNK * 8 * 1152),
+            out_moe: f(super::forward::CHUNK * 8 * 2304),
+            out_moe_reduced: f(super::forward::CHUNK * 2304),
+            ids_moe: metal.device.new_buffer(super::forward::CHUNK as u64 * 8 * 4, MTLResourceOptions::StorageModeShared),
+            wts_moe: f(super::forward::CHUNK * 8),
+            bucket_ids: metal.device.new_buffer(128 * 64 * 4, MTLResourceOptions::StorageModeShared),
+            bucket_n: metal.device.new_buffer(128 * 4, MTLResourceOptions::StorageModeShared),
             cur: f(2304),
             inp_sa: f(2304),
             blocks: f(4 * 2304),
@@ -206,6 +224,9 @@ pub struct Inkling2GpuModel {
     pub ablate_head: bool,
     /// prefill chunk size (INK2_CHUNK, capped at forward::CHUNK); 1 = per-token
     pub chunk: usize,
+    /// Use the grouped-expert GEMM for prefill (INK2_MOE_GEMM=1). Measured
+    /// slower than the per-token kernels at chunk <= 32, see AGENTS.md E30.
+    pub moe_gemm: bool,
 }
 
 impl Inkling2GpuModel {
@@ -389,6 +410,7 @@ impl Inkling2GpuModel {
         let ablate_proj = ablate.contains("proj");
         let ablate_ffn = ablate.contains("ffn");
         let ablate_head = ablate.contains("head");
+        let moe_gemm = std::env::var("INK2_MOE_GEMM").map(|v| v == "1").unwrap_or(false);
         let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
 
         Ok(Self {
@@ -414,6 +436,7 @@ impl Inkling2GpuModel {
             ablate_ffn,
             ablate_head,
             chunk,
+            moe_gemm,
         })
     }
 

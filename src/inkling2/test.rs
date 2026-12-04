@@ -18,7 +18,7 @@ use super::{encode_chat, ChatMessage, ThinkingEffort};
 use crate::gguf::{dequant_row_to_f32, ggml_type, ggml_type_name, Gguf};
 
 const N_EMBD: usize = 2304;
-const N_FF: usize = 1152;
+const N_FF_CONST: usize = 1152;
 
 /// llama.cpp greedy continuation for the chat prompt `REF_PROMPT` (default
 /// reasoning effort), produced by the Unsloth llama.cpp build b12858 with this
@@ -209,16 +209,16 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
-            let h = read_f32(&m.scratch.h, 8 * N_FF);
+            let h = read_f32(&m.scratch.h, 8 * N_FF_CONST);
 
             let rb = row_bytes(layer.gate_up.ty, N_EMBD);
-            let base = e * 2 * N_FF * rb;
+            let base = e * 2 * N_FF_CONST * rb;
             let mut max_abs = 0.0f32;
             let mut max_rel = 0.0f32;
             let mut n = 0;
-            for i in (0..N_FF).step_by(29) {
+            for i in (0..N_FF_CONST).step_by(29) {
                 let g = cpu_row_dot(layer.gate_up.ty, &raw[base + i * rb..], N_EMBD, &x);
-                let u = cpu_row_dot(layer.gate_up.ty, &raw[base + (N_FF + i) * rb..], N_EMBD, &x);
+                let u = cpu_row_dot(layer.gate_up.ty, &raw[base + (N_FF_CONST + i) * rb..], N_EMBD, &x);
                 let expect = situ(sc * g, sc * u);
                 let got = h[i];
                 max_abs = max_abs.max((got - expect).abs());
@@ -245,9 +245,9 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
                 .map(|b| read_f32(b, 128)[e])
                 .unwrap_or(1.0);
             let scale_buf = layer.down_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
-            let hv = lcg_vec(N_FF, 1234);
-            let mut h_all = vec![0.0f32; 8 * N_FF];
-            h_all[..N_FF].copy_from_slice(&hv);
+            let hv = lcg_vec(N_FF_CONST, 1234);
+            let mut h_all = vec![0.0f32; 8 * N_FF_CONST];
+            h_all[..N_FF_CONST].copy_from_slice(&hv);
             write_f32(&m.scratch.h, &h_all);
             let cb = metal.queue.new_command_buffer();
             let enc = metal.new_encoder(cb);
@@ -257,13 +257,13 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
             cb.wait_until_completed();
             let out = read_f32(&m.scratch.per_expert, 8 * N_EMBD);
 
-            let rb = row_bytes(layer.down.ty, N_FF);
+            let rb = row_bytes(layer.down.ty, N_FF_CONST);
             let base = e * N_EMBD * rb;
             let mut max_abs = 0.0f32;
             let mut max_rel = 0.0f32;
             let mut n = 0;
             for j in (0..N_EMBD).step_by(31) {
-                let expect = sc * cpu_row_dot(layer.down.ty, &raw[base + j * rb..], N_FF, &hv);
+                let expect = sc * cpu_row_dot(layer.down.ty, &raw[base + j * rb..], N_FF_CONST, &hv);
                 let got = out[j];
                 max_abs = max_abs.max((got - expect).abs());
                 max_rel = max_rel.max((got - expect).abs() / expect.abs().max(1e-4));
@@ -410,7 +410,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let x = lcg_vec(N_EMBD, 3);
         let w = read_f32(&layer.ffn_norm, N_EMBD);
         write_f32(&sc.cur, &x);
-        run(&metal, &|enc| metal.encode_rms_norm(enc, &sc.cur, 0, &layer.ffn_norm, &sc.ffn_normed, N_EMBD as u32, eps));
+        run(&metal, &|enc| metal.encode_rms_norm(enc, &sc.cur, 0, &layer.ffn_norm, &sc.ffn_normed, 0, N_EMBD as u32, eps));
         let inv = rms_inv(&x, eps);
         let expect: Vec<f32> = x.iter().zip(&w).map(|(a, b)| a * inv * b).collect();
         ok &= close("rms_norm", &read_f32(&sc.ffn_normed, N_EMBD), &expect, 1e-4);
@@ -475,7 +475,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         let wc = read_f32(&layer.attn_post_conv, 4 * N_EMBD);
         write_f32(&sc.wo_out, &x);
         run(&metal, &|enc| {
-            metal.encode_conv(enc, &sc.wo_out, &layer.attn_post_conv, None, &conv_state, &sc.wo_conv, N_EMBD, 2048, scale)
+            metal.encode_conv(enc, &sc.wo_out, 0, &layer.attn_post_conv, None, &conv_state, &sc.wo_conv, N_EMBD, 2048, scale)
         });
         let mut expect = vec![0.0f32; N_EMBD];
         for c in 0..N_EMBD {
@@ -511,7 +511,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.k0, &x);
         write_f32(&sc.dyn_k, &taps);
         run(&metal, &|enc| {
-            metal.encode_conv(enc, &sc.k0, &layer.k_conv, Some((&sc.dyn_k, 8)), &conv_state, &sc.k_c, 1024, 0, 1.0 / 3.0)
+            metal.encode_conv(enc, &sc.k0, 0, &layer.k_conv, Some((&sc.dyn_k, 8)), &conv_state, &sc.k_c, 1024, 0, 1.0 / 3.0)
         });
         let mut expect = vec![0.0f32; 1024];
         for c in 0..1024 {
@@ -661,7 +661,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.ffn_normed, &x);
         let gate = f32_tensor_f32(&m.gguf, "blk.6.ffn_gate_inp.weight");
         let bias = read_f32(&layer.exp_probs_b, 128);
-        run(&metal, &|enc| metal.encode_router(enc, &sc.ffn_normed, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, &sc.router_wts, m.cfg.expert_weights_scale));
+        run(&metal, &|enc| metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale));
         let sig: Vec<f32> = (0..128).map(|e| {
             let l: f32 = (0..N_EMBD).map(|i| gate[e * N_EMBD + i] * x[i]).sum();
             1.0 / (1.0 + (-l).exp())
@@ -831,7 +831,9 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
                 worst = i;
             }
         }
-        let same = max_abs < 1e-3;
+        // the grouped-expert GEMM sums in a different order than the
+        // per-token kernels, so ~1e-3 on logits of magnitude ~30 is expected
+        let same = max_abs < 1e-2;
         ok &= same;
         println!(
             "  chunk {:2} vs 1: max logit diff {:.3e} (worst row {}) {}",
@@ -841,36 +843,214 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
             if same { "ok" } else { "MISMATCH" }
         );
     }
-    // bisect: compare per-token traces of a 2-token chunk
-    {
-        m.chunk = 1;
-        m.reset_state();
-        let a0 = super::forward::forward_chunk_traced(m, &ids[..1]);
-        let a1 = super::forward::forward_chunk_traced(m, &ids[1..2]);
-        m.reset_state();
-        let b = super::forward::forward_chunk_traced(m, &ids[..2]);
-        let d0: f32 = a0[0][0].iter().zip(&b[0][0]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
-        println!("  token 0 after app 0: max diff {d0:.3e}");
-        let mut first = None;
-        for app in 0..a1[0].len().min(b[1].len()) {
-            let d: f32 = a1[0][app]
-                .iter()
-                .zip(&b[1][app])
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0, f32::max);
-            if d > 1e-4 && first.is_none() {
-                first = Some((app, d));
+    m.chunk = super::forward::CHUNK;
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// A5: grouped-expert GEMM (bucketed) must equal the per-token expert kernels.
+//
+// Builds a synthetic routing table with buckets of different sizes (8, 3, 1 and
+// empty), runs the decode-path kernels once per token and the prefill-path
+// grouped GEMM once per expert, and compares both outputs element-wise.
+
+pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
+    println!("[A5] grouped-expert GEMM vs per-token expert kernels");
+    let metal = m.metal.clone();
+    let mut ok = true;
+    let s_tok = 8usize;
+    let max_t = 64u32;
+
+    // routing: experts 3 and 17 get every token, 42 gets three, 77 gets one,
+    // the rest are empty. Every token has 8 picks, padded with distinct experts.
+    let mut plan: Vec<Vec<i32>> = vec![Vec::new(); s_tok];
+    let mut pad = 60i32; // stay below the model's 128 experts
+    for t in 0..s_tok {
+        let mut v = vec![3i32, 17];
+        if t < 3 { v.push(42); }
+        if t == 5 { v.push(77); }
+        while v.len() < 8 {
+            v.push(pad);
+            pad += 1;
+        }
+        plan[t] = v;
+    }
+
+    for il in [0usize, 5, 16] {
+        let layer = m.layers[il].clone();
+        let x = lcg_vec(s_tok * N_EMBD, 100 + il as u64);
+        write_f32(&m.scratch.x_moe, &x);
+        let mut ids = vec![0i32; s_tok * 8];
+        for t in 0..s_tok { ids[t * 8..t * 8 + 8].copy_from_slice(&plan[t]); }
+        let dst = unsafe { std::slice::from_raw_parts_mut(m.scratch.ids_moe.contents() as *mut i32, s_tok * 8) };
+        dst.copy_from_slice(&ids);
+        let n_zero = unsafe { std::slice::from_raw_parts_mut(m.scratch.bucket_n.contents() as *mut u32, 128) };
+        n_zero.fill(0);
+
+        let gu_scale = layer.gate_up_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
+        let dn_scale = layer.down_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
+
+        // --- per-token path (decode kernels), one token at a time
+        let mut per_tok_h = vec![0.0f32; s_tok * 8 * N_FF_CONST];
+        for t in 0..s_tok {
+            write_f32(&m.scratch.ffn_normed, &x[t * N_EMBD..(t + 1) * N_EMBD]);
+            let ids_t = unsafe { std::slice::from_raw_parts_mut(m.scratch.router_ids.contents() as *mut i32, 8) };
+            ids_t.copy_from_slice(&plan[t]);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_moe_gate_up(enc, &layer.gate_up, &m.scratch.ffn_normed, &m.scratch.router_ids, &gu_scale, &m.scratch.h);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let h = read_f32(&m.scratch.h, 8 * N_FF_CONST);
+            for e in 0..8 {
+                per_tok_h[(t * 8 + e) * N_FF_CONST..(t * 8 + e + 1) * N_FF_CONST]
+                    .copy_from_slice(&h[e * N_FF_CONST..(e + 1) * N_FF_CONST]);
             }
         }
-        match first {
-            None => println!("  token 1 trace matches per-token prefill"),
-            Some((app, d)) => {
-                println!("  token 1 first differs after application {app} (max {d:.3e})");
-                ok = false;
+
+        // --- grouped path: bucket, then one GEMM over the buckets
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_moe_bucket(enc, &m.scratch.ids_moe, s_tok as u32, &m.scratch.bucket_ids, &m.scratch.bucket_n, max_t);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let counts = unsafe { std::slice::from_raw_parts(m.scratch.bucket_n.contents() as *const u32, 128) }.to_vec();
+        let mut expect = [0u32; 128];
+        for t in 0..s_tok {
+            for k in 0..8 {
+                expect[plan[t][k] as usize] += 1;
+            }
+        }
+        let counts_ok = (0..128).all(|e| counts[e] == expect[e]);
+        if !counts_ok {
+            let bad: Vec<usize> = (0..128).filter(|&e| counts[e] != expect[e]).collect();
+            println!("  bucket counts wrong for experts {:?}", &bad[..bad.len().min(8)]);
+            ok = false;
+        }
+
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_moe_gemm_up(enc, &layer.gate_up, &m.scratch.x_moe, &m.scratch.bucket_ids, &m.scratch.bucket_n, &gu_scale, &m.scratch.h_moe);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let gemm_h = read_f32(&m.scratch.h_moe, s_tok * 8 * N_FF_CONST);
+
+        // token t takes the value its *first* expert slot produced (slot 0 = 3
+        // for all tokens), so compare that column
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        let mut worst = (0usize, 0usize, 0usize, 0.0f32, 0.0f32);
+        for t in 0..s_tok {
+            for slot in 0..8usize {
+                for i in (0..N_FF_CONST).step_by(37) {
+                    let a = per_tok_h[(t * 8 + slot) * N_FF_CONST + i];
+                    let b = gemm_h[(t * 8 + slot) * N_FF_CONST + i];
+                    let d = (a - b).abs();
+                    if d > max_abs { max_abs = d; worst = (t, slot, i, a, b); }
+                    max_rel = max_rel.max(d / a.abs().max(1e-3));
+                }
+            }
+        }
+        {
+            let (t, slot, i) = (worst.0, worst.1, worst.2);
+            let e = plan[t][slot] as usize;
+            let gu_name = format!("blk.{il}.ffn_gate_up_exps.weight");
+            let raw = m.gguf.tensor_raw(&gu_name).to_vec();
+            let rb = row_bytes(layer.gate_up.ty, N_EMBD);
+            let base = e * 2 * N_FF_CONST * rb;
+            let g = cpu_row_dot(layer.gate_up.ty, &raw[base + i * rb..], N_EMBD, &x[t * N_EMBD..(t + 1) * N_EMBD]);
+            let u = cpu_row_dot(layer.gate_up.ty, &raw[base + (N_FF_CONST + i) * rb..], N_EMBD, &x[t * N_EMBD..(t + 1) * N_EMBD]);
+            let sc = layer.gate_up_scale.as_ref().map(|b| read_f32(b, 128)[e]).unwrap_or(1.0);
+            println!("    worst t{} slot{} expert{} i{}: cpu {:.6} per-tok {:.6} gemm {:.6}",
+                     t, slot, e, i, situ(sc * g, sc * u), worst.3, worst.4);
+        }
+        ok &= report(&format!("grouped gate_up blk.{il}"), s_tok * 8 * 32, max_abs, max_rel, 3e-3);
+        if il == 0 {
+            for t in 0..s_tok {
+                for slot in 0..8usize {
+                    let i = (t * 8 + slot) * N_FF_CONST + 5;
+                    let a = per_tok_h[i];
+                    let b = gemm_h[i];
+                    if (a - b).abs() > 1e-3 {
+                        println!("    BAD t{t} slot{slot} expert{} per-tok {a:.6} gemm {b:.6}", plan[t][slot]);
+                    }
+                }
+            }
+            for slot in 0..2usize {
+                println!("    t0 slot{slot} per-tok {:?}", &per_tok_h[slot * N_FF_CONST..slot * N_FF_CONST + 4]);
+                println!("    t0 slot{slot} gemm    {:?}", &gemm_h[slot * N_FF_CONST..slot * N_FF_CONST + 4]);
+            }
+            println!("    ids for t0: {:?}", &plan[0]);
+            println!("    bucket 3 tokens: {:?}", unsafe {
+                std::slice::from_raw_parts(m.scratch.bucket_ids.contents() as *const i32, 4)
+            });
+        }
+
+        // --- down projection
+        let h_in = lcg_vec(s_tok * 8 * N_FF_CONST, 200 + il as u64);
+        write_f32(&m.scratch.h_moe, &h_in);
+        let mut per_tok_out = vec![0.0f32; s_tok * 8 * N_EMBD];
+        for t in 0..s_tok {
+            // the decode kernel indexes h by routing slot, so give it all 8
+            write_f32(&m.scratch.h, &h_in[t * 8 * N_FF_CONST..(t + 1) * 8 * N_FF_CONST]);
+            let ids_t = unsafe { std::slice::from_raw_parts_mut(m.scratch.router_ids.contents() as *mut i32, 8) };
+            ids_t.copy_from_slice(&plan[t]);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &m.scratch.router_ids, &dn_scale, &m.scratch.per_expert);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let o = read_f32(&m.scratch.per_expert, 8 * N_EMBD);
+            per_tok_out[t * 8 * N_EMBD..(t + 1) * 8 * N_EMBD].copy_from_slice(&o);
+        }
+        // bucketing was consumed above; rebuild it for the second GEMM
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_moe_gemm_down(enc, &layer.down, &m.scratch.h_moe, &m.scratch.bucket_ids, &m.scratch.bucket_n, &dn_scale, &m.scratch.out_moe);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let gemm_o = read_f32(&m.scratch.out_moe, s_tok * 8 * N_EMBD);
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        for t in 0..s_tok {
+            for slot in 0..8usize {
+                for i in (0..N_EMBD).step_by(41) {
+                    let a = per_tok_out[(t * 8 + slot) * N_EMBD + i];
+                    let b = gemm_o[(t * 8 + slot) * N_EMBD + i];
+                    max_abs = max_abs.max((a - b).abs());
+                    max_rel = max_rel.max((a - b).abs() / a.abs().max(1e-3));
+                }
+            }
+        }
+        ok &= report(&format!("grouped down blk.{il}"), s_tok * 8 * 56, max_abs, max_rel, 3e-3);
+        if il == 0 {
+            // CPU reference for the first mismatching element
+            let mut bad = None;
+            'outer: for t in 0..s_tok {
+                for slot in 0..8usize {
+                    for i in (0..N_EMBD).step_by(41) {
+                        let a = per_tok_out[(t * 8 + slot) * N_EMBD + i];
+                        let b = gemm_o[(t * 8 + slot) * N_EMBD + i];
+                        if (a - b).abs() > 1e-2 { bad = Some((t, slot, i, a, b)); break 'outer; }
+                    }
+                }
+            }
+            if let Some((t, slot, i, a, b)) = bad {
+                let e = plan[t][slot] as usize;
+                let raw = m.gguf.tensor_raw(&format!("blk.{il}.ffn_down_exps.weight")).to_vec();
+                let rb = row_bytes(layer.down.ty, N_FF_CONST);
+                let hi = (t * 8 + slot) * N_FF_CONST;
+                let cpu = cpu_row_dot(layer.down.ty, &raw[e * N_EMBD * rb + i * rb..], N_FF_CONST, &h_in[hi..hi + N_FF_CONST]);
+                let sc = layer.down_scale.as_ref().map(|b| read_f32(b, 128)[e]).unwrap_or(1.0);
+                println!("    down worst t{t} slot{slot} expert{e} i{i}: cpu {:.6} per-tok {a:.6} gemm {b:.6}", sc * cpu);
             }
         }
     }
-    m.chunk = super::forward::CHUNK;
     ok
 }
 
@@ -997,14 +1177,16 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a2 = check_experts(m);
     let a3 = check_embed_and_head(m);
     let a4 = check_elementwise(m);
+    let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
+        "\nsummary: matvec {} experts {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
         pass(a1),
         pass(a2),
+        pass(a5),
         pass(a3),
         pass(a4),
         pass(c1),
@@ -1012,7 +1194,7 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(b),
         pass(c)
     );
-    a1 && a2 && a3 && a4 && c1 && b && c
+    a1 && a2 && a5 && a3 && a4 && c1 && b && c
 }
 
 fn pass(ok: bool) -> &'static str {

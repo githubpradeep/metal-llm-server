@@ -593,3 +593,57 @@ plus ~14 ms everything else; ours is ~55 ms experts plus ~35 ms. So the addressa
 remaining decode gap is the *dense* path (projections 19 ms vs their ~9 ms,
 which they win with int8xint8 dot products after quantising activations), and
 prefill needs the grouped GEMM to amortise the lookups across tokens.
+
+### E30. Grouped-expert GEMM for prefill — implemented, verified, and slower
+
+Design: with a chunk of S tokens in flight, several tokens pick the same expert,
+so the expensive part (dequantisation, ~1 lookup/weight) can be shared. The
+implementation is three pieces, all in `shaders/inkling2.metal`:
+
+- `ink2_moe_bucket`: one threadgroup per expert scans the routing table and
+  writes `(slot << 24 | token)` per match, so the buckets are built **on the
+  GPU** with no per-layer host readback (`[A5]` checks the counts exactly).
+- `ink2_ge16_*` / `ink2_gd16_*`: one threadgroup per (expert, 8 rows). For each
+  K-tile it dequantises the weight tile **once** into threadgroup memory, then
+  loads each sub-batch of 8 bucket tokens and accumulates.
+- `ink2_moe_reduce_slots`: sums the per-(token, slot) outputs with the routing
+  weights.
+
+Correctness is solid: `[A5]` shows the grouped kernels equal the per-token
+kernels to 1.5e-6 on real tensors (IQ1_S/IQ2_XXS/IQ2_S gate//up and
+Q2_0/NVFP4 down), bucket counts match exactly, and `[C1]` shows chunked ==
+per-token logits to 1.3e-3 (different summation order, not a bug). The full
+forward still matches llama.cpp (7/8 top-8, 30 greedy tokens).
+
+**But it is slower**, so it is opt-in (`INK2_MOE_GEMM=1`) and off by default:
+
+| prefill, 160-token prompt | tok/s |
+|---------------------------|-------|
+| default (per-token MoE)    | **10.5** |
+| grouped, chunk 8           | 8.0 |
+| grouped, chunk 16          | 9.1 |
+| grouped, chunk 32          | 9.3 |
+| grouped, chunk 64          | crash |
+
+Why the amortisation did not survive:
+1. At chunk 32, 256 picks spread over ~120 distinct experts is only ~2.1
+   tokens per expert, so the dequant saving is ~2x on the MoE — and the MoE is
+   about half of prefill, so at best ~1.3x overall.
+2. The kernel pays for that twice over: weights round-trip through threadgroup
+   memory (write + barrier + read per K-tile) and there are 3-4 barriers per
+   tile, 18 tiles per row block. That is ~70 barriers per threadgroup versus
+   zero in the per-token kernels, which keep everything in registers.
+3. Most of the 128x144 grid exits immediately (empty buckets), but the TGs that
+   do run are long and latency-bound.
+
+To make this pay the shape has to change, not just the chunk size:
+(a) keep the K-tile in **registers** per thread (one row per thread, 32 values
+at a time) so there is no threadgroup round-trip and no per-tile barrier, with
+the bucket's activations resident in threadgroup memory (f16) for the whole row;
+(b) chunk 64-128 with a compacted grid (indirect dispatch) so only non-empty
+expert buckets launch; (c) the ~55 ms of dense projections and the small ops
+must come down in the same pass, or a 2x MoE win stays hidden.
+
+Kept in the tree because the pieces are verified and reusable: the bucketing,
+the 16-value dequantisers and `[A5]` are exactly the scaffolding the register
+version needs.

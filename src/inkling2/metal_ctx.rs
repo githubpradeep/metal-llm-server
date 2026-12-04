@@ -63,6 +63,14 @@ pub struct InkMetal {
     pub moe_gate_up_iq2_s: ComputePipelineState,
     pub moe_down_q2_0: ComputePipelineState,
     pub moe_down_nvfp4: ComputePipelineState,
+    pub moe_bucket: ComputePipelineState,
+    pub moe_reduce_slots: ComputePipelineState,
+    pub ge16_iq1_s: ComputePipelineState,
+    pub ge16_iq2_xxs: ComputePipelineState,
+    pub ge16_iq2_xs: ComputePipelineState,
+    pub ge16_iq2_s: ComputePipelineState,
+    pub gd16_q2_0: ComputePipelineState,
+    pub gd16_nvfp4: ComputePipelineState,
     pub moe_reduce: ComputePipelineState,
     pub logit_softcap: ComputePipelineState,
     pub argmax: ComputePipelineState,
@@ -154,6 +162,14 @@ impl InkMetal {
         let p_gu_iq2_s = get("ink2_moe_gate_up_situ_iq2_s");
         let p_dn_q2_0 = get("ink2_moe_down_q2_0");
         let p_dn_nvfp4 = get("ink2_moe_down_nvfp4");
+        let p_moe_bucket = get("ink2_moe_bucket");
+        let p_moe_reduce_slots = get("ink2_moe_reduce_slots");
+        let p_ge16_iq1_s = get("ink2_ge16_iq1_s");
+        let p_ge16_iq2_xxs = get("ink2_ge16_iq2_xxs");
+        let p_ge16_iq2_xs = get("ink2_ge16_iq2_xs");
+        let p_ge16_iq2_s = get("ink2_ge16_iq2_s");
+        let p_gd16_q2_0 = get("ink2_gd16_q2_0");
+        let p_gd16_nvfp4 = get("ink2_gd16_nvfp4");
         let p_moe_reduce = get("ink2_moe_reduce");
         let p_logit_softcap = get("ink2_logit_softcap");
         let p_argmax = get("ink2_argmax_greedy");
@@ -205,6 +221,14 @@ impl InkMetal {
             moe_gate_up_iq2_s: p_gu_iq2_s,
             moe_down_q2_0: p_dn_q2_0,
             moe_down_nvfp4: p_dn_nvfp4,
+            moe_bucket: p_moe_bucket,
+            moe_reduce_slots: p_moe_reduce_slots,
+            ge16_iq1_s: p_ge16_iq1_s,
+            ge16_iq2_xxs: p_ge16_iq2_xxs,
+            ge16_iq2_xs: p_ge16_iq2_xs,
+            ge16_iq2_s: p_ge16_iq2_s,
+            gd16_q2_0: p_gd16_q2_0,
+            gd16_nvfp4: p_gd16_nvfp4,
             moe_reduce: p_moe_reduce,
             logit_softcap: p_logit_softcap,
             argmax: p_argmax,
@@ -345,13 +369,14 @@ impl InkMetal {
         x_off: u64,
         wgt: &Buffer,
         out: &Buffer,
+        out_off: u64,
         n: u32,
         eps: f32,
     ) {
                 enc.set_compute_pipeline_state(&self.rms_norm);
         enc.set_buffer(0, Some(x), x_off);
         enc.set_buffer(1, Some(wgt), 0);
-        enc.set_buffer(2, Some(out), 0);
+        enc.set_buffer(2, Some(out), out_off);
         enc.set_bytes(3, 4, &n as *const u32 as *const _);
         enc.set_bytes(4, 4, &eps as *const f32 as *const _);
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
@@ -420,6 +445,7 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         x: &Buffer,
+        x_off: u64,
         wc: &Buffer,
         dyn_taps: Option<(&Buffer, usize)>,
         state: &Buffer,
@@ -429,7 +455,7 @@ impl InkMetal {
         out_scale: f32,
     ) {
                 enc.set_compute_pipeline_state(&self.conv_apply);
-        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(0, Some(x), x_off);
         enc.set_buffer(1, Some(wc), 0);
         let (dyn_buf, n_heads) = match dyn_taps {
             Some((b, nh)) => (b, nh),
@@ -584,18 +610,21 @@ impl InkMetal {
         &self,
         enc: &ComputeCommandEncoderRef,
         x: &Buffer,
+        x_off: u64,
         gate_w: &Buffer,
         bias: &Buffer,
         ids: &Buffer,
+        ids_off: u64,
         wts: &Buffer,
+        wts_off: u64,
         w_scale: f32,
     ) {
                 enc.set_compute_pipeline_state(&self.router_topk);
-        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(0, Some(x), x_off);
         enc.set_buffer(1, Some(gate_w), 0);
         enc.set_buffer(2, Some(bias), 0);
-        enc.set_buffer(3, Some(ids), 0);
-        enc.set_buffer(4, Some(wts), 0);
+        enc.set_buffer(3, Some(ids), ids_off);
+        enc.set_buffer(4, Some(wts), wts_off);
         enc.set_bytes(5, 4, &w_scale as *const f32 as *const _);
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
@@ -663,6 +692,107 @@ impl InkMetal {
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Build per-expert token buckets from the routing table (on the GPU).
+    pub fn encode_moe_bucket(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        ids: &Buffer,
+        n_tokens: u32,
+        bucket_ids: &Buffer,
+        bucket_n: &Buffer,
+        max_t: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.moe_bucket);
+        enc.set_buffer(0, Some(ids), 0);
+        enc.set_bytes(1, 4, &n_tokens as *const u32 as *const _);
+        enc.set_buffer(2, Some(bucket_ids), 0);
+        enc.set_buffer(3, Some(bucket_n), 0);
+        enc.set_bytes(4, 4, &max_t as *const u32 as *const _);
+        let tg = MTLSize { width: 128, height: 1, depth: 1 };
+        let th = MTLSize { width: 1, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Grouped gate//up+SiTU GEMM over the per-expert token buckets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_gemm_up(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate_up: &GpuW,
+        x: &Buffer,
+        bucket_ids: &Buffer,
+        bucket_n: &Buffer,
+        scales: &Buffer,
+        h: &Buffer,
+    ) {
+        let pipe = match gate_up.ty {
+            ggml_type::IQ1_S => &self.ge16_iq1_s,
+            ggml_type::IQ2_XXS => &self.ge16_iq2_xxs,
+            ggml_type::IQ2_XS => &self.ge16_iq2_xs,
+            ggml_type::IQ2_S => &self.ge16_iq2_s,
+            other => panic!("ink2 moe gemm up: unsupported type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&gate_up.buf), 0);
+        enc.set_buffer(1, Some(x), 0);
+        enc.set_buffer(2, Some(bucket_ids), 0);
+        enc.set_buffer(3, Some(bucket_n), 0);
+        enc.set_buffer(4, Some(scales), 0);
+        enc.set_buffer(5, Some(h), 0);
+        let tg = MTLSize { width: 128 * ((1152u64 + 7) / 8), height: 1, depth: 1 };
+        let th = MTLSize { width: 128, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Grouped down projection GEMM over the per-expert token buckets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_moe_gemm_down(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        down: &GpuW,
+        h: &Buffer,
+        bucket_ids: &Buffer,
+        bucket_n: &Buffer,
+        scales: &Buffer,
+        out: &Buffer,
+    ) {
+        let pipe = match down.ty {
+            ggml_type::Q2_0 => &self.gd16_q2_0,
+            ggml_type::NVFP4 => &self.gd16_nvfp4,
+            other => panic!("ink2 moe gemm down: unsupported type {}", other),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&down.buf), 0);
+        enc.set_buffer(1, Some(h), 0);
+        enc.set_buffer(2, Some(bucket_ids), 0);
+        enc.set_buffer(3, Some(bucket_n), 0);
+        enc.set_buffer(4, Some(scales), 0);
+        enc.set_buffer(5, Some(out), 0);
+        let tg = MTLSize { width: 128 * ((2304u64 + 7) / 8), height: 1, depth: 1 };
+        let th = MTLSize { width: 128, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Reduce the grouped GEMM's per-(token, slot) outputs with the routing weights.
+    pub fn encode_moe_reduce_slots(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        per_slot: &Buffer,
+        wts: &Buffer,
+        out: &Buffer,
+        n_tokens: u32,
+    ) {
+        let n = n_tokens * 2304;
+        enc.set_compute_pipeline_state(&self.moe_reduce_slots);
+        enc.set_buffer(0, Some(per_slot), 0);
+        enc.set_buffer(1, Some(wts), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n_tokens as *const u32 as *const _);
+        let tg = MTLSize { width: (n as u64 + 255) / 256, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
 
