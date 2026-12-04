@@ -72,6 +72,7 @@ pub struct InkMetal {
     pub mm_q5_k: ComputePipelineState,
     pub mm_q6_k: ComputePipelineState,
     pub mm_iq3_xxs: ComputePipelineState,
+    pub rms_norm_rows: ComputePipelineState,
     pub moe_reduce_slots: ComputePipelineState,
     pub ge16_iq1_s: ComputePipelineState,
     pub ge16_iq2_xxs: ComputePipelineState,
@@ -179,6 +180,7 @@ impl InkMetal {
         let p_mm_q5_k = get("ink2_mm_q5_k");
         let p_mm_q6_k = get("ink2_mm_q6_k");
         let p_mm_iq3_xxs = get("ink2_mm_iq3_xxs");
+        let p_rms_norm_rows = get("ink2_rms_norm_rows");
         let p_moe_reduce_slots = get("ink2_moe_reduce_slots");
         let p_ge16_iq1_s = get("ink2_ge16_iq1_s");
         let p_ge16_iq2_xxs = get("ink2_ge16_iq2_xxs");
@@ -246,6 +248,7 @@ impl InkMetal {
             mm_q5_k: p_mm_q5_k,
             mm_q6_k: p_mm_q6_k,
             mm_iq3_xxs: p_mm_iq3_xxs,
+            rms_norm_rows: p_rms_norm_rows,
             moe_reduce_slots: p_moe_reduce_slots,
             ge16_iq1_s: p_ge16_iq1_s,
             ge16_iq2_xxs: p_ge16_iq2_xxs,
@@ -448,6 +451,30 @@ impl InkMetal {
         enc.dispatch_thread_groups(tg, th);
     }
 
+    /// Row-batched rms norm: `n_rows` rows of `n` values each, `stride` apart.
+    pub fn encode_rms_norm_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        wgt: &Buffer,
+        out: &Buffer,
+        n_rows: u32,
+        n: u32,
+        eps: f32,
+        stride: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.rms_norm_rows);
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(wgt), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &eps as *const f32 as *const _);
+        enc.set_bytes(5, 4, &stride as *const u32 as *const _);
+        let tg = MTLSize { width: n_rows as u64, height: 1, depth: 1 };
+        let th = MTLSize { width: 256, height: 1, depth: 1 };
+        enc.dispatch_thread_groups(tg, th);
+    }
+
     pub fn encode_rms_norm_v(&self, enc: &ComputeCommandEncoderRef, v: &Buffer, out: &Buffer, eps: f32) {
                 enc.set_compute_pipeline_state(&self.rms_norm_v);
         enc.set_buffer(0, Some(v), 0);
@@ -628,6 +655,9 @@ impl InkMetal {
         queries: &Buffer,
         out: &Buffer,
         nq: u32,
+        n_tokens: u32,
+        stride_blocks: u32,
+        stride_cur: u32,
     ) {
                 enc.set_compute_pipeline_state(&self.mix);
         enc.set_buffer(0, Some(blocks), blocks_off);
@@ -635,9 +665,12 @@ impl InkMetal {
         enc.set_buffer(2, Some(cur), cur_off);
         enc.set_buffer(3, Some(queries), 0);
         enc.set_buffer(4, Some(out), 0);
+        enc.set_bytes(5, 4, &nq as *const u32 as *const _);
+        enc.set_bytes(6, 4, &stride_blocks as *const u32 as *const _);
+        enc.set_bytes(7, 4, &stride_cur as *const u32 as *const _);
         let tg = MTLSize {
             width: nq as u64,
-            height: 1,
+            height: n_tokens as u64,
             depth: 1,
         };
         let th = MTLSize { width: 32, height: 1, depth: 1 };

@@ -1912,6 +1912,38 @@ kernel void ink2_rms_norm(
     for (uint i = tid; i < n; i += 256) out[i] = x[i] * invv[0] * wgt[i];
 }
 
+// Row-batched rms norm: one threadgroup per row, same weight vector.
+// grid: (n_rows,) x 256
+kernel void ink2_rms_norm_rows(
+    device const float *x [[buffer(0)]],
+    constant float *wgt [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    constant uint &stride [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgidx [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float invv[1];
+    threadgroup float partial[8];
+    device const float *xr = x + (size_t)row * stride;
+    device float *outr = out + (size_t)row * stride;
+    float ss = 0.0f;
+    for (uint i = tid; i < n; i += 256) ss += xr[i] * xr[i];
+    float s = simd_sum(ss);
+    if (lane == 0) partial[sgidx] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        invv[0] = rsqrt(total / (float)n + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += 256) outr[i] = xr[i] * invv[0] * wgt[i];
+}
+
 // V rms norm (unweighted, per 128-dim kv head).  grid: (8,) x 32
 kernel void ink2_rms_norm_v(
     device const float *v [[buffer(0)]],
@@ -2140,19 +2172,26 @@ kernel void ink2_mix(
     constant uint &n_blocks [[buffer(1)]],
     device const float *cur [[buffer(2)]],        // [2304]
     device const float *queries [[buffer(3)]],    // [nq, 2304]
-    device float *out [[buffer(4)]],             // [nq, 2304]
-    uint qi [[threadgroup_position_in_grid]],
+    device float *out [[buffer(4)]],             // [n_tokens][nq][2304]
+    constant uint &nq [[buffer(5)]],
+    constant uint &stride_blocks [[buffer(6)]],  // elements per chunk token
+    constant uint &stride_cur [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
+    // tg.y selects the chunk token (stride 0 = single-token behaviour)
+    const uint qi = tg.x;
+    device const float *blk = blocks + (size_t)tg.y * stride_blocks;
+    device const float *curp = cur + (size_t)tg.y * stride_cur;
     uint n_states = n_blocks + 1;
     threadgroup float inv[5];
     threadgroup float probs[5];
     device const float *states[5];
     // state s < n_blocks is block (n_blocks - 1 - s): the newest block first
     for (uint s = 0; s < n_blocks; ++s) {
-        states[s] = blocks + (size_t)(n_blocks - 1 - s) * N_EMBD;
+        states[s] = blk + (size_t)(n_blocks - 1 - s) * N_EMBD;
     }
-    states[n_blocks] = cur;
+    states[n_blocks] = curp;
 
     if (tid < n_states) {
         float ss = 0.0f;
@@ -2183,7 +2222,8 @@ kernel void ink2_mix(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device float *o = out + (size_t)qi * N_EMBD;
+    // one output row per (chunk token, query); tg.y selects the token
+    device float *o = out + (size_t)(tg.y * nq + qi) * N_EMBD;
     for (uint i = tid; i < N_EMBD; i += 32) {
         float a = 0.0f;
         for (uint s = 0; s < n_states; ++s) a += probs[s] * states[s][i] * inv[s];

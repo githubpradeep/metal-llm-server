@@ -606,7 +606,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.blocks, &blocks);
         write_f32(&sc.cur, &cur);
         write_f32(&sc.msg, &queries);
-        run(&metal, &|enc| metal.encode_mix(enc, &sc.blocks, 0, 3, &sc.cur, 0, &sc.msg, &sc.attn_in, 3));
+        run(&metal, &|enc| metal.encode_mix(enc, &sc.blocks, 0, 3, &sc.cur, 0, &sc.msg, &sc.attn_in, 3, 1, 0, 0));
         let norm = |v: &[f32]| -> Vec<f32> {
             let inv = rms_inv(v, 1e-6);
             v.iter().map(|a| a * inv).collect()
@@ -844,6 +844,97 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
         );
     }
     m.chunk = super::forward::CHUNK;
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// A9: row-batched norm and mix (the pieces prefill batching needs).
+// Compares the batched kernels against the single-row ones for several rows.
+
+pub fn check_batched_ops(m: &mut Inkling2GpuModel) -> bool {
+    println!("[A9] row-batched norm / mix vs single-row kernels");
+    let metal = m.metal.clone();
+    let mut ok = true;
+    let layer = m.layers[6].clone();
+    let sc = &m.scratch;
+    let eps = m.cfg.rms_eps;
+    let rows = 5usize;
+
+    // rms_norm_rows over 5 rows of 2304
+    {
+        let x = lcg_vec(rows * N_EMBD, 501);
+        let dst = metal.new_buffer_f32(rows * N_EMBD);
+        write_f32(&dst, &x);
+        let out_batch = metal.new_buffer_f32(rows * N_EMBD);
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_rms_norm_rows(enc, &dst, &layer.ffn_norm, &out_batch, rows as u32, N_EMBD as u32, eps, N_EMBD as u32);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let batch = read_f32(&out_batch, rows * N_EMBD);
+
+        let mut worst = 0.0f32;
+        for r in 0..rows {
+            let one = metal.new_buffer_f32(N_EMBD);
+            write_f32(&one, &x[r * N_EMBD..(r + 1) * N_EMBD]);
+            let out1 = metal.new_buffer_f32(N_EMBD);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_rms_norm(enc, &one, 0, &layer.ffn_norm, &out1, 0, N_EMBD as u32, eps);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let single = read_f32(&out1, N_EMBD);
+            for i in (0..N_EMBD).step_by(17) {
+                worst = worst.max((single[i] - batch[r * N_EMBD + i]).abs());
+            }
+        }
+        ok &= report("rms_norm_rows (5 rows)", rows * 136, worst, worst, 1e-4);
+    }
+
+    // mix over 4 chunk tokens with per-token blocks/cur
+    {
+        let n_tok = 4usize;
+        let blocks = lcg_vec(n_tok * 4 * N_EMBD, 502);
+        let cur = lcg_vec(n_tok * N_EMBD, 503);
+        let query = lcg_vec(3 * N_EMBD, 504);
+        let bb = metal.new_buffer_f32(n_tok * 4 * N_EMBD);
+        let cb_ = metal.new_buffer_f32(n_tok * N_EMBD);
+        let qb = metal.new_buffer_f32(3 * N_EMBD);
+        write_f32(&bb, &blocks);
+        write_f32(&cb_, &cur);
+        write_f32(&qb, &query);
+        let out_batch = metal.new_buffer_f32(n_tok * 3 * N_EMBD);
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        metal.encode_mix(enc, &bb, 0, 3, &cb_, 0, &qb, &out_batch, 3, n_tok as u32, (4 * N_EMBD) as u32, N_EMBD as u32);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let batch = read_f32(&out_batch, n_tok * 3 * N_EMBD);
+
+        let mut worst = 0.0f32;
+        for t in 0..n_tok {
+            let b1 = metal.new_buffer_f32(4 * N_EMBD);
+            let c1 = metal.new_buffer_f32(N_EMBD);
+            write_f32(&b1, &blocks[t * 4 * N_EMBD..(t + 1) * 4 * N_EMBD]);
+            write_f32(&c1, &cur[t * N_EMBD..(t + 1) * N_EMBD]);
+            let o1 = metal.new_buffer_f32(3 * N_EMBD);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_mix(enc, &b1, 0, 3, &c1, 0, &qb, &o1, 3, 1, 0, 0);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let single = read_f32(&o1, 3 * N_EMBD);
+            for i in (0..3 * N_EMBD).step_by(19) {
+                worst = worst.max((single[i] - batch[t * 3 * N_EMBD + i]).abs());
+            }
+        }
+        ok &= report("mix (4 chunk tokens x 3 queries)", n_tok * 363, worst, worst, 2e-4);
+    }
+    let _ = sc;
     ok
 }
 
@@ -1262,16 +1353,18 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a3 = check_embed_and_head(m);
     let a4 = check_elementwise(m);
     let a6 = check_mul_mm(m);
+    let a9 = check_batched_ops(m);
     let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} dense-gemm {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
         pass(a1),
         pass(a2),
         pass(a6),
+        pass(a9),
         pass(a5),
         pass(a3),
         pass(a4),
@@ -1280,7 +1373,7 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(b),
         pass(c)
     );
-    a1 && a2 && a6 && a5 && a3 && a4 && c1 && b && c
+    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c
 }
 
 fn pass(ok: bool) -> &'static str {

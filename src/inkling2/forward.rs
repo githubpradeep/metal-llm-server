@@ -98,6 +98,9 @@ fn layer_step(
             layer.attn_res_query.as_ref().unwrap(),
             &sc.attn_in,
             nq,
+            1,
+            0,
+            0,
         );
         if pass == 0 {
             if full {
@@ -199,7 +202,7 @@ fn layer_step(
     // INK2_ABLATE=ffn skips the whole block (timing only).
     if !m.ablate_ffn {
         let nb = m.n_blocks_chunk[t];
-        metal.encode_mix(enc, &m.scratch.blocks_chunk, bo, nb, &m.scratch.cur_chunk, co, &layer.ffn_res_query, &sc.ffn_in, 1);
+        metal.encode_mix(enc, &m.scratch.blocks_chunk, bo, nb, &m.scratch.cur_chunk, co, &layer.ffn_res_query, &sc.ffn_in, 1, 1, 0, 0);
         if pass > 0 {
             let ctrl = layer.ctrl.as_ref().unwrap();
             metal.encode_control(enc, &sc.ffn_in, 0, &sc.msg, 3 * CUR_BYTES, &ctrl[3].down, &ctrl[3].gain, &ctrl[3].forget, &sc.ffn_in);
@@ -280,6 +283,9 @@ fn encode_messages(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, phy
         layer.msg_query.as_ref().unwrap(),
         &sc.msg,
         4,
+        1,
+        0,
+        0,
     );
 }
 
@@ -388,6 +394,9 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
         &m.output_res_query,
         &m.scratch.final_normed,
         1,
+        1,
+        0,
+        0,
     );
     metal.encode_rms_norm(enc, &m.scratch.final_normed, 0, &m.output_norm, &m.scratch.final_normed, 0, N_EMBD, m.cfg.rms_eps);
     if m.ablate_head {
