@@ -27,15 +27,15 @@ const Q_DIM: usize = 3072;
 
 /// Tokens advanced per prefill chunk (also the depth of the multi-token
 /// scratch buffers, see `InkScratch::CHUNK`).
-pub const CHUNK: usize = 32;
+pub const CHUNK: usize = 128;
 
 const CUR_BYTES: u64 = N_EMBD as u64 * 4;
 /// Bucket capacity per expert (matches the shader's MAXT).
-pub const MAXT: u32 = 64;
+pub const MAXT: u32 = 128;
 const BLOCKS_BYTES: u64 = 4 * CUR_BYTES;
 
 #[inline]
-fn cur_off(t: usize) -> u64 {
+pub fn cur_off(t: usize) -> u64 {
     t as u64 * CUR_BYTES
 }
 
@@ -46,7 +46,7 @@ fn row_off(t: usize, dim: u64) -> u64 {
 }
 
 #[inline]
-fn blocks_off(t: usize) -> u64 {
+pub fn blocks_off(t: usize) -> u64 {
     t as u64 * BLOCKS_BYTES
 }
 
@@ -72,6 +72,7 @@ fn layer_step(
     let conv_state = &m.conv_state[slot];
     let kv = &m.kv[slot];
     let n_blocks = m.n_blocks_chunk[t];
+    let par_small = !m.ablate_ctrl && m.metal.use_par_small.load(std::sync::atomic::Ordering::Relaxed);
 
     let co = cur_off(t);
     let bo = blocks_off(t);
@@ -99,20 +100,22 @@ fn layer_step(
         (&sc.in_qn, &sc.in_qn, &sc.in_qn)
     } else {
         let nq = layer.attn_res_nq;
-        metal.encode_mix(
-            enc,
-            &m.scratch.blocks_chunk,
-            bo,
-            n_blocks,
-            &m.scratch.cur_chunk,
-            co,
-            layer.attn_res_query.as_ref().unwrap(),
-            &sc.attn_in,
-            nq,
-            1,
-            0,
-            0,
-        );
+        if !m.ablate_mix {
+            metal.encode_mix(
+                enc,
+                &m.scratch.blocks_chunk,
+                bo,
+                n_blocks,
+                &m.scratch.cur_chunk,
+                co,
+                layer.attn_res_query.as_ref().unwrap(),
+                &sc.attn_in,
+                nq,
+                1,
+                0,
+                0,
+            );
+        }
         if pass == 0 {
             if full {
                 let row = |j: u64| j * CUR_BYTES;
@@ -130,9 +133,18 @@ fn layer_step(
             let ctrl = layer.ctrl.as_ref().unwrap();
             let row = |j: u64| j * CUR_BYTES;
             let coff = |j: u64| if full { j * CUR_BYTES } else { 0 };
-            metal.encode_control(enc, &sc.attn_in, coff(0), &sc.msg, row(0), &ctrl[0].down, &ctrl[0].gain, &ctrl[0].forget, &sc.in_qn);
-            metal.encode_control(enc, &sc.attn_in, coff(1), &sc.msg, row(1), &ctrl[1].down, &ctrl[1].gain, &ctrl[1].forget, &sc.in_kn);
-            metal.encode_control(enc, &sc.attn_in, coff(2), &sc.msg, row(2), &ctrl[2].down, &ctrl[2].gain, &ctrl[2].forget, &sc.in_vn);
+            if !m.ablate_ctrl {
+                if par_small {
+                    for (j, out) in [&sc.in_qn, &sc.in_kn, &sc.in_vn].iter().enumerate() {
+                        metal.encode_control_par(enc, &sc.attn_in, coff(j as u64), &sc.msg, row(j as u64),
+                            &ctrl[j].down, &ctrl[j].gain, &ctrl[j].forget, out, &sc.ctrl_ginv, &sc.ctrl_h);
+                    }
+                } else {
+                    metal.encode_control(enc, &sc.attn_in, coff(0), &sc.msg, row(0), &ctrl[0].down, &ctrl[0].gain, &ctrl[0].forget, &sc.in_qn);
+                    metal.encode_control(enc, &sc.attn_in, coff(1), &sc.msg, row(1), &ctrl[1].down, &ctrl[1].gain, &ctrl[1].forget, &sc.in_kn);
+                    metal.encode_control(enc, &sc.attn_in, coff(2), &sc.msg, row(2), &ctrl[2].down, &ctrl[2].gain, &ctrl[2].forget, &sc.in_vn);
+                }
+            }
             if full {
                 metal.encode_rms_norm(enc, &sc.in_qn, 0, layer.q_inp_norm.as_ref().unwrap(), &sc.in_qn, 0, N_EMBD, m.cfg.rms_eps);
                 metal.encode_rms_norm(enc, &sc.in_kn, 0, layer.k_inp_norm.as_ref().unwrap(), &sc.in_kn, 0, N_EMBD, m.cfg.rms_eps);
@@ -166,7 +178,7 @@ fn layer_step(
     };
     // per-token slice of the chunked input when the batch prep ran
     let in_off = if prepped { cur_off(t) } else { 0 };
-    let (dyn_k, dyn_v) = if full {
+    let (dyn_k, dyn_v) = if full && !m.ablate_conv {
         metal.encode_matvec(enc, layer.attn_k_conv_proj.as_ref().unwrap(), in_k, in_off, &sc.dyn_k);
         metal.encode_matvec(enc, layer.attn_v_conv_proj.as_ref().unwrap(), in_v, in_off, &sc.dyn_v);
         (Some((&sc.dyn_k, m.cfg.n_head_kv)), Some((&sc.dyn_v, m.cfg.n_head_kv)))
@@ -179,8 +191,10 @@ fn layer_step(
     } else {
         (&sc.k0, 0, &sc.v0, 0)
     };
-    metal.encode_conv(enc, k0_buf, k0_off, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
-    metal.encode_conv(enc, v0_buf, v0_off, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
+    if !m.ablate_conv {
+        metal.encode_conv(enc, k0_buf, k0_off, &layer.k_conv, dyn_k, conv_state, &sc.k_c, m.cfg.n_embd_k_gqa, 0, kv_scale);
+        metal.encode_conv(enc, v0_buf, v0_off, &layer.v_conv, dyn_v, conv_state, &sc.v_c, m.cfg.n_embd_k_gqa, m.cfg.conv_v(), kv_scale);
+    }
 
     // ---- clips and V norm
     let (q_raw_buf, q_raw_off) = if prepped { (&sc.qc, row_off(t, 3072)) } else { (&sc.q_raw, 0) };
@@ -206,7 +220,9 @@ fn layer_step(
         metal.encode_matvec(enc, &layer.wo, &sc.attn_gated, 0, &sc.wo_out);
     }
     let post_scale = 1.0 / 5.0f32.sqrt();
-    metal.encode_conv(enc, &sc.wo_out, 0, &layer.attn_post_conv, None, conv_state, &sc.wo_conv, m.cfg.n_embd, m.cfg.conv_attn_post(), post_scale);
+    if !m.ablate_conv {
+        metal.encode_conv(enc, &sc.wo_out, 0, &layer.attn_post_conv, None, conv_state, &sc.wo_conv, m.cfg.n_embd, m.cfg.conv_attn_post(), post_scale);
+    }
 
     // ---- block-start push or residual add
     if is_block_start {
@@ -223,16 +239,24 @@ fn layer_step(
     // INK2_ABLATE=ffn skips the whole block (timing only).
     if !m.ablate_ffn {
         let nb = m.n_blocks_chunk[t];
-        metal.encode_mix(enc, &m.scratch.blocks_chunk, bo, nb, &m.scratch.cur_chunk, co, &layer.ffn_res_query, &sc.ffn_in, 1, 1, 0, 0);
-        if pass > 0 {
+        if !m.ablate_mix {
+            metal.encode_mix(enc, &m.scratch.blocks_chunk, bo, nb, &m.scratch.cur_chunk, co, &layer.ffn_res_query, &sc.ffn_in, 1, 1, 0, 0);
+        }
+        if pass > 0 && !m.ablate_ctrl {
             let ctrl = layer.ctrl.as_ref().unwrap();
-            metal.encode_control(enc, &sc.ffn_in, 0, &sc.msg, 3 * CUR_BYTES, &ctrl[3].down, &ctrl[3].gain, &ctrl[3].forget, &sc.ffn_in);
+            if par_small {
+                metal.encode_control_par(enc, &sc.ffn_in, 0, &sc.msg, 3 * CUR_BYTES,
+                    &ctrl[3].down, &ctrl[3].gain, &ctrl[3].forget, &sc.ffn_in, &sc.ctrl_ginv, &sc.ctrl_h);
+            } else {
+                metal.encode_control(enc, &sc.ffn_in, 0, &sc.msg, 3 * CUR_BYTES, &ctrl[3].down, &ctrl[3].gain, &ctrl[3].forget, &sc.ffn_in);
+            }
         }
         if defer_moe {
             // Chunked prefill: normalise into the per-token MoE input buffer and
             // route here; the experts for the whole chunk run as one grouped
             // GEMM after every token of this layer has been prepared.
             metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.x_moe, cur_off(t), N_EMBD, m.cfg.rms_eps);
+            if !m.ablate_router {
             metal.encode_router(
                 enc,
                 &sc.x_moe,
@@ -245,6 +269,7 @@ fn layer_step(
                 (t * 8 * 4) as u64,
                 m.cfg.expert_weights_scale,
             );
+            }
         } else {
             metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.ffn_normed, 0, N_EMBD, m.cfg.rms_eps);
             if !m.ablate_proj {
@@ -259,7 +284,9 @@ fn layer_step(
                 metal.encode_moe_down(enc, &layer.down, &sc.h, &sc.router_ids, dn_scale, &sc.per_expert);
                 metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD);
             }
-            metal.encode_conv(enc, &sc.ffn_out, 0, &layer.ffn_post_conv, None, conv_state, &sc.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
+            if !m.ablate_conv {
+                metal.encode_conv(enc, &sc.ffn_out, 0, &layer.ffn_post_conv, None, conv_state, &sc.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
+            }
             metal.encode_add_at(enc, &m.scratch.cur_chunk, co, &sc.ffn_conv, 0, &m.scratch.cur_chunk, co, N_EMBD);
         }
     }
@@ -334,6 +361,10 @@ fn layer_attn_prep_chunk(
 /// Batched MoE for every chunk token of one layer: build the per-expert buckets
 /// on the GPU, run the grouped GEMMs, then reduce over the routing slots.
 fn layer_moe_chunk(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, slot: usize, n: usize) {
+    // INK2_ABLATE=moe: skip the grouped experts too (timing only)
+    if m.ablate_moe {
+        return;
+    }
     let metal = m.metal.clone();
     let layer = &m.layers[m.cfg.slot_phys[slot]];
     let gu_scale = layer.gate_up_scale.clone().unwrap_or_else(|| metal.ones_128.clone());

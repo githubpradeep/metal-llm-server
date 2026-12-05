@@ -826,6 +826,11 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
         let mut worst = 0usize;
         for (i, (a, b)) in got.iter().zip(&reference).enumerate() {
             let d = (a - b).abs();
+            if !d.is_finite() {
+                max_abs = f32::INFINITY;
+                worst = i;
+                break;
+            }
             if d > max_abs {
                 max_abs = d;
                 worst = i;
@@ -996,6 +1001,28 @@ pub fn check_mul_mm(m: &mut Inkling2GpuModel) -> bool {
         cb.wait_until_completed();
         let y = read_f32(&y_buf, n_tok * rows);
 
+        if std::env::var("INK2_MMA_DBG").is_ok() && ty == ggml_type::F32 {
+            let wf: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            for t in 0..2usize {
+                let got: Vec<f32> = (0..8).map(|r| y[t * rows + r]).collect();
+                let want: Vec<f32> = (0..8).map(|r| (0..k).map(|i| x[t * k + i] * wf[r * k + i]).sum()).collect();
+                println!("  dbg t={} got  {:?}", t, got.iter().map(|v| (v * 1e3).round() / 1e3).collect::<Vec<_>>());
+                println!("  dbg t={} want {:?}", t, want.iter().map(|v| (v * 1e3).round() / 1e3).collect::<Vec<_>>());
+            }
+            for (tt, rr) in [(2usize, 0usize), (7, 0), (8, 0), (0, 8), (0, 16), (0, 32), (0, rows / 2), (12, rows - 1)] {
+                let d = (0..k).map(|i| x[tt * k + i] * wf[rr * k + i]).sum::<f32>();
+                println!("  dbg t={} r={} got {:.6} want {:.6}", tt, rr, y[tt * rows + rr], d);
+            }
+            // where does the first row of token 0 actually come from?
+            let v = y[0];
+            let mut best = (0usize, 0usize, f32::MAX);
+            for tt in 0..n_tok { for r in 0..[8usize, 16, 32, 64].iter().cloned().fold(64, usize::min) {
+                let d = (0..k).map(|i| x[tt * k + i] * wf[r * k + i]).sum::<f32>();
+                if (d - v).abs() < best.2 { best = (tt, r, (d - v).abs()); }
+            }}
+            println!("  dbg y[0][0]={} closest (t={}, r={}) diff={}", v, best.0, best.1, best.2);
+        }
+
         // reference: the decode matvec, once per token
         let mut max_abs = 0.0f32;
         let mut max_rel = 0.0f32;
@@ -1034,7 +1061,7 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
     let metal = m.metal.clone();
     let mut ok = true;
     let s_tok = 8usize;
-    let max_t = 64u32;
+    let max_t = super::forward::MAXT;
 
     // routing: experts 3 and 17 get every token, 42 gets three, 77 gets one,
     // the rest are empty. Every token has 8 picks, padded with distinct experts.
@@ -1125,7 +1152,9 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
                     let b = gemm_h[(t * 8 + slot) * N_FF_CONST + i];
                     let d = (a - b).abs();
                     if d > max_abs { max_abs = d; worst = (t, slot, i, a, b); }
-                    max_rel = max_rel.max(d / a.abs().max(1e-3));
+                    // absolute error: an f16 weight tile (MMA path) cannot hold
+                    // a small-value relative bound
+                    max_rel = max_rel.max(d / a.abs().max(1.0));
                 }
             }
         }
@@ -1198,7 +1227,7 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
                     let a = per_tok_out[(t * 8 + slot) * N_EMBD + i];
                     let b = gemm_o[(t * 8 + slot) * N_EMBD + i];
                     max_abs = max_abs.max((a - b).abs());
-                    max_rel = max_rel.max((a - b).abs() / a.abs().max(1e-3));
+                    max_rel = max_rel.max((a - b).abs() / a.abs().max(1.0));
                 }
             }
         }
@@ -1347,6 +1376,84 @@ pub fn check_forward(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
 }
 
 /// Run every check; returns true when all pass.
+
+// ---------------------------------------------------------------------------
+// A12: parallel small ops (mix, control) must equal the serial kernels.
+//
+// The parallel variants reorder the 2304/4608-long reductions, so agreement is
+// checked to f32 reassociation (1e-5 relative), not bit equality. Same weights,
+// same inputs, real model buffers.
+
+pub fn check_parallel_small_ops(m: &mut Inkling2GpuModel) -> bool {
+    println!("[A12] parallel mix / control vs serial kernels");
+    let metal = m.metal.clone();
+    let mut ok = true;
+    let layer = m.layers[6].clone();
+
+    // ---- block mix: same inputs through both pipelines
+    {
+        let n_blocks = 3u32;
+        let q = layer.attn_res_query.clone().unwrap();
+        let blocks = lcg_vec(2 * 4 * N_EMBD, 611);
+        let cur = lcg_vec(2 * N_EMBD, 612);
+        let bb = metal.new_buffer_f32(2 * 4 * N_EMBD);
+        let cb_ = metal.new_buffer_f32(2 * N_EMBD);
+        write_f32(&bb, &blocks);
+        write_f32(&cb_, &cur);
+        let mut out = Vec::new();
+        for par in [false, true] {
+            metal.use_par_small.store(par, std::sync::atomic::Ordering::Relaxed);
+            let o = metal.new_buffer_f32(3 * 3 * N_EMBD);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_mix(enc, &bb, 0, n_blocks, &cb_, 0, &q, &o, 3, 1, 0, 0);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            out.push(read_f32(&o, 3 * N_EMBD));
+        }
+        metal.use_par_small.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut worst = 0.0f32;
+        for (a, b) in out[0].iter().zip(&out[1]) {
+            worst = worst.max((a - b).abs() / a.abs().max(1.0));
+        }
+        ok &= report("mix parallel vs serial", 3 * N_EMBD, worst, worst, 1e-5);
+    }
+
+    // ---- control gate: cur/msg + real loop weights
+    if let Some(ctrl) = layer.ctrl.as_ref() {
+        let c = &ctrl[3];
+        let cur = lcg_vec(N_EMBD, 613);
+        let msg = lcg_vec(N_EMBD, 614);
+        let cb_ = metal.new_buffer_f32(N_EMBD);
+        let mb = metal.new_buffer_f32(N_EMBD);
+        write_f32(&cb_, &cur);
+        write_f32(&mb, &msg);
+        let mut out = Vec::new();
+        for par in [false, true] {
+            let o = metal.new_buffer_f32(N_EMBD);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            if par {
+                metal.encode_control_par(enc, &cb_, 0, &mb, 0, &c.down, &c.gain, &c.forget, &o,
+                    &m.scratch.ctrl_ginv, &m.scratch.ctrl_h);
+            } else {
+                metal.encode_control(enc, &cb_, 0, &mb, 0, &c.down, &c.gain, &c.forget, &o);
+            }
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            out.push(read_f32(&o, N_EMBD));
+        }
+        let mut worst = 0.0f32;
+        for (a, b) in out[0].iter().zip(&out[1]) {
+            worst = worst.max((a - b).abs() / a.abs().max(1.0));
+        }
+        ok &= report("control parallel vs serial", N_EMBD, worst, worst, 1e-5);
+    }
+    ok
+}
+
 pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a1 = check_matvecs(m);
     let a2 = check_experts(m);
@@ -1354,13 +1461,14 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a4 = check_elementwise(m);
     let a6 = check_mul_mm(m);
     let a9 = check_batched_ops(m);
+    let a12 = check_parallel_small_ops(m);
     let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {} parallel {}",
         pass(a1),
         pass(a2),
         pass(a6),
@@ -1371,9 +1479,10 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(c1),
         pass(c0),
         pass(b),
-        pass(c)
+        pass(c),
+        pass(a12)
     );
-    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c
+    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c && a12
 }
 
 fn pass(ok: bool) -> &'static str {

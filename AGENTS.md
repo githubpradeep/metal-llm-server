@@ -692,3 +692,104 @@ not on memory. That single change is the gate for P1, P2 and P3.
 Measured helpers that are reusable and verified: `deq32_*` (32-value index math
 for all seven dense formats), `[A6]`/`[A9]` crosschecks, the GPU bucketing, the
 `mul_mm` harness in `--ink2-mm-bench`, and the paired `tools/ink2_bench.py`.
+
+---
+
+## Inkling 2 Mini — honest measurement, then the small-op win (2026-12-05)
+
+Baseline from `llama-bench -p 160,376 -n 32 -r 3` on the same M1 Pro:
+**pp160 128.65, pp376 148.90, tg32 17.01 tok/s**. Ours before this session:
+pp ~9.8-10.8, tg ~10.2-10.6.
+
+### E32. Ablation timing is unusable here; isolate ops instead
+
+Dropping a stage inside the real graph does not just change speed, it feeds
+denormals/NaN forward. Measured `INK2_ABLATE` deltas on the decode token came
+out non-monotonic (`mix` ablated: 197 ms/token vs a 134 ms baseline; `attn`
+faster, `ctrl` *slower*). Discarded the approach.
+
+`--ink2-op-bench` (`src/inkling2/opbench.rs`) times one op at a time on real
+weights, N reps inside one command buffer, and prints calls/token from the
+actual schedule plus GB/s. Calibration: the F16 LM head reads 922 MB in 6.38 ms
+= **144 GB/s**, which matches the streaming bandwidth measured earlier, so the
+harness is trustworthy for large streaming ops.
+
+Findings (decode, ~96 layer applications, produced ~459 ms of summed "time"
+against a 92 ms real token, so treat absolute values as upper bounds but
+ratios/GB/s as sound):
+
+| op | ms/call | calls/token | GB/s |
+|---|---:|---:|---:|
+| lm head (F16, 922 MB) | 6.38 | 1 | 144 |
+| attention @512 | 0.39 | 48 | — |
+| expert gate_up (8) | 0.355 | 48 | — |
+| block mix | 0.139 | 96 | — |
+| expert down (8) | 0.222 | 48 | — |
+| control gate | 0.183 | ~96 | — |
+| matvec attn_q (Q6_K) | 0.173 | 48 | 44 |
+| router top-8 | 0.097 | 48 | — |
+| matvec attn_k (Q8_0) | 0.069 | 48 | 37 |
+| matvec sink_proj | 0.059 | 48 | 1.9 |
+
+Two things follow. First, every trivial op (clip, conv, kv append, residual
+add) lands at a **~15 us floor** regardless of its size, which is the CPU
+encode rate being measured once the GPU work is smaller than the encoding - so
+the small-op tail is dispatch-bound, not GPU-bound (this is also why prefill
+costs the same per prompt token as decode: both issue the same per-token
+dispatch sequence). Second, `mix`/`control`/`router`/`sink_proj` are
+latency-bound by construction: they run in *one* threadgroup and let only a few
+lanes participate in a 2304/4608-long reduction.
+
+### E33. Parallel mix + control: 1.49x decode, 1.3x prefill (kept)
+
+`ink2_mix_par` (256 threads per (token,query), one pass computing both
+`|state|^2` and `q.state` per state, simd+tg reduction) and a three-dispatch
+control (`ink2_ctrl_scale` -> `ink2_ctrl_down_par` 64 threadgroups x 256 threads
+-> `ink2_ctrl_up_par` 72 warps with float4 rows). `INK2_PAR_SMALL=0` restores
+the serial kernels.
+
+| | serial | parallel | |
+|---|---:|---:|---|
+| control gate | 0.183 ms | 0.039 ms | 4.7x |
+| block mix | 0.139 ms | 0.043 ms | 3.3x |
+
+End-to-end decode, three interleaved pairs (this machine drifts >10% between
+batches, so only alternated pairs are meaningful):
+
+| pair | serial ms/tok | parallel ms/tok | saved |
+|---|---:|---:|---:|
+| 1 | 95.92 | 63.52 | 32.4 |
+| 2 | 94.40 | 65.21 | 29.2 |
+| 3 | 91.80 | 62.41 | 29.4 |
+
+**10.6 -> 15.7 tok/s (1.49x).** Paired `tools/ink2_bench.py` against llama-cli,
+same prompts: pp 13.9/14.0 vs 104.8/113.3 (7.5-8.1x behind, was ~13x),
+tg 14.6/13.3 vs 16.2/15.9 (**1.11-1.20x behind, was ~1.6x**).
+
+Correctness: `[A12]` mix 4.6e-7, control 1.5e-6 (reassociation only);
+`[C1]` chunked vs per-token **0.000e0**; 30/30 greedy tokens; all kernel checks
+green.
+
+### Rejected in the same pass (defaulted off)
+
+- **MMA tiles** (`INK2_MMA`): `[A6]` still misses the 2e-4 gate and `[C1]`
+  differs by 2.9 logits, because the tile rounds weights to f16 and routing is
+  discrete. The earlier green summary was an artifact of `[C1]` skipping itself
+  when MMA was on; that skip is removed. Off.
+- **Vectorised Q6_K matvec** (`INK2_MV_VEC`): ported the reference structure
+  (16 lanes per 256-value block, hoisted activations, per-quarter scales) and
+  swept rows-per-warp 1/2/4/8. No change (0.157-0.20 ms vs 0.157 scalar), so
+  the quantised matvec is not limited by unpack structure or warp count at these
+  shapes. Default off, kernel kept.
+
+### Next, in measured order
+
+1. **Router** (0.097 ms x 48 = 4.7 ms, 12 GB/s, one threadgroup): same pattern
+   as control - 128 threadgroups for the projections plus the existing serial
+   top-8 selection. Should recover ~4 ms/token, i.e. decode parity.
+2. **Prefill is still 7.5-8x behind** and is not a GEMM problem: it issues the
+   per-token dispatch sequence (mix/control/conv/clip/router/attn) once per
+   prompt token, so it costs what decode costs per token. The batched chunk
+   graph in `docs/12` (one dispatch per stage per chunk, repeated passes
+   included) is the lever; `ink2_mix`/`ink2_rms_norm_rows`/`mul_mm`/the grouped
+   expert kernels are already written for it.

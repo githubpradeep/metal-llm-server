@@ -74,6 +74,7 @@ pub struct InkSlotKv {
 }
 
 /// Per-token scratch buffers (all f32 unless noted).
+#[derive(Clone)]
 pub struct InkScratch {
     /// Per-chunk-token residual streams, block-residual lists, prelude copies
     /// and loop-message banks (see `forward::CHUNK`). One slice per token.
@@ -137,6 +138,8 @@ pub struct InkScratch {
     pub router_wts: Buffer,    // f32[8]
     pub dyn_k: Buffer,          // 32
     pub dyn_v: Buffer,          // 32
+    pub ctrl_ginv: Buffer,      // f32[1] parallel control scale
+    pub ctrl_h: Buffer,         // f32[64] parallel control rank activations
     pub h: Buffer,              // [8][1152]
     pub per_expert: Buffer,     // [8][2304]
     pub ffn_out: Buffer,        // 2304
@@ -160,7 +163,7 @@ impl InkScratch {
             out_moe_reduced: f(super::forward::CHUNK * 2304),
             ids_moe: metal.device.new_buffer(super::forward::CHUNK as u64 * 8 * 4, MTLResourceOptions::StorageModeShared),
             wts_moe: f(super::forward::CHUNK * 8),
-            bucket_ids: metal.device.new_buffer(128 * 64 * 4, MTLResourceOptions::StorageModeShared),
+            bucket_ids: metal.device.new_buffer(128 * super::forward::MAXT as u64 * 4, MTLResourceOptions::StorageModeShared),
             bucket_n: metal.device.new_buffer(128 * 4, MTLResourceOptions::StorageModeShared),
             attn_in_c: f(super::forward::CHUNK * 3 * 2304),
             in_qc: f(super::forward::CHUNK * 2304),
@@ -206,6 +209,8 @@ impl InkScratch {
             router_wts: f(8),
             dyn_k: f(32),
             dyn_v: f(32),
+            ctrl_ginv: f(1),
+            ctrl_h: f(64),
             h: f(8 * 1152),
             per_expert: f(8 * 2304),
             ffn_out: f(2304),
@@ -235,13 +240,17 @@ pub struct Inkling2GpuModel {
     pub out_token_buf: Buffer, // i32[1]
     pub pos: u32,
     /// Host-side block-residual count per chunk token (grows to 4).
-    pub n_blocks_chunk: [u32; 32],
+    pub n_blocks_chunk: [u32; super::forward::CHUNK],
     /// Profiling knobs (INK2_ABLATE=attn,moe): drop a phase to time the rest.
     pub ablate_attn: bool,
     pub ablate_moe: bool,
     pub ablate_proj: bool,
     pub ablate_ffn: bool,
     pub ablate_head: bool,
+    pub ablate_ctrl: bool,
+    pub ablate_conv: bool,
+    pub ablate_mix: bool,
+    pub ablate_router: bool,
     /// prefill chunk size (INK2_CHUNK, capped at forward::CHUNK); 1 = per-token
     pub chunk: usize,
     /// Use the grouped-expert GEMM for prefill (INK2_MOE_GEMM=1). Measured
@@ -432,6 +441,10 @@ impl Inkling2GpuModel {
         let ablate_proj = ablate.contains("proj");
         let ablate_ffn = ablate.contains("ffn");
         let ablate_head = ablate.contains("head");
+        let ablate_ctrl = ablate.contains("ctrl");
+        let ablate_conv = ablate.contains("conv");
+        let ablate_mix = ablate.contains("mix");
+        let ablate_router = ablate.contains("router");
         let moe_gemm = std::env::var("INK2_MOE_GEMM").map(|v| v == "1").unwrap_or(false);
         let batch_dense = std::env::var("INK2_BATCH_DENSE").map(|v| v == "1").unwrap_or(false);
         let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
@@ -452,12 +465,16 @@ impl Inkling2GpuModel {
             scratch,
             out_token_buf,
             pos: 0,
-            n_blocks_chunk: [0; 32],
+            n_blocks_chunk: [0; super::forward::CHUNK],
             ablate_attn,
             ablate_moe,
             ablate_proj,
             ablate_ffn,
             ablate_head,
+            ablate_ctrl,
+            ablate_conv,
+            ablate_mix,
+            ablate_router,
             chunk,
             moe_gemm,
             batch_dense,
@@ -475,7 +492,7 @@ impl Inkling2GpuModel {
             }
         }
         self.pos = 0;
-        self.n_blocks_chunk = [0; 32];
+        self.n_blocks_chunk = [0; super::forward::CHUNK];
     }
 }
 

@@ -1,4 +1,189 @@
-# Inkling 2 Mini — plan to reach llama.cpp performance
+# Inkling 2 Mini — Metal engine design and performance gates
+
+## Current implementation plan (2026-12-05)
+
+Target **single-request inference on M1 Pro**, using the same
+`Inkling-2-Mini-UD-IQ2_XXS.gguf` and the existing serial OpenAI endpoint.
+Keep the forward pass on Metal. The sections below “Previous parity plan”
+are the December 4 estimates and experiment history; the following gates
+supersede their ordering, throughput targets and estimates of llama.cpp's internals.
+
+### Status (2026-12-05, after the first implementation pass)
+
+The measurement-first steps are done and the first lever paid off. Current
+paired numbers against llama-cli, same prompts, same machine:
+
+| case | ours | llama.cpp | ratio |
+|---|---:|---:|---:|
+| prefill, 160 tokens | 13.9 tok/s | 104.8 | 7.5x behind |
+| prefill, 376 tokens | 14.0 tok/s | 113.3 | 8.1x behind |
+| decode after those prompts | 14.6 / 13.3 tok/s | 16.2 / 15.9 | **1.11-1.20x behind** |
+
+Decode was 1.6x behind at the start of the session; making the loop control
+gates and the block mix parallel (they were one-threadgroup, few-lane
+reductions) took the token from 94.4 to 63.5 ms. Details and the rejected
+hypotheses are in `AGENTS.md` E32/E33.
+
+What that measurement changed in this plan:
+
+- Stage costs are now measured per op (`--ink2-op-bench`), not ablated;
+  ablations feed denormals forward and produced non-monotonic timings.
+- Trivial ops sit at a ~15 us floor, which is the CPU encode rate: the small-op
+  tail is **dispatch-bound**, and that is also why prefill costs the same per
+  prompt token as decode. Batching the small ops out of the token loop is the
+  prefill lever, and it is the same work as making them fast.
+- The quantised dense matvec is ~37-44 GB/s regardless of unpack structure or
+  rows per warp (ported the reference layout, swept 1/2/4/8); it is not an
+  easy 2x and is deferred behind the dispatch/attention work.
+- MMA tiles stay off: they still miss `[A6]` and `[C1]` (see below).
+
+Next in measured order: the router (4.7 ms/token, one threadgroup, same fix as
+control) for decode parity, then the batched chunk graph for prefill.
+
+### Reference numbers to beat (llama-bench, unmodified binary)
+
+Fresh local measurements, December 5:
+
+| Workload | Unsloth llama-bench b12858 | Current llama-sinks, default path |
+|---|---:|---:|
+| Short prompt processing | 128.65 ± 1.93 tok/s, pp160 | 9.84 tok/s, 169 tokens |
+| Medium prompt processing | 148.90 ± 0.24 tok/s, pp376 | 10.83 tok/s, 385 tokens |
+| Token generation | 17.01 ± 0.09 tok/s, tg32 | 10.22 / 9.80 tok/s, 32 steps **after** those prompts |
+
+Reference command: `llama-bench -m "$MODEL" -ngl 99 -p 160,376 -n 32 -r 3 -o md`
+(reported build `35002c6ef`, MTL/BLAS). Ours:
+`target/release/llama-sinks --inkling2-bench "$MODEL" --ctx 4096 --lens 160,376 -n 32`.
+Ours warms up, rounds prompt length to whole filler strings and times one run.
+These are **sizing measurements**, not matched-token speed ratios or TTFT.
+The earlier 64–116 tok/s CLI results are a different workload.
+
+**Proposed release margin:** at least 1.10× the reference's warm prefill and
+decode throughput separately, and at most 0.90× its warm 376-in/64-out turn
+latency. For scale, today's pp376 and tg32 imply **164 tok/s (6.1 ms/prompt
+token)** and **18.7 tok/s (53.4 ms/generated token)**. Use contemporaneous paired
+measurements, not these fixed numbers, for release. Include TTFT, inter-token
+latency, load time and peak resident memory; don't count prompt caching, fewer
+reasoning tokens or concurrent users as single-request speedups.
+
+### Why change the executor first
+
+- In `src/inkling2/forward.rs`, the outer loop is by layer, but `layer_step`
+  still encodes most operations **S times** for a chunk of S tokens. Later
+  core passes always call it with `prepped=false`. The optional dense path
+  batches five input projections; it does not batch the output projection,
+  recurrent gates or whole FFN. A faster GEMM cannot accelerate its non-callers.
+- A real Q6_K projection at S=32 took 0.71 ms with MMA vs 2.73 ms with
+  repeated matvecs. Two completed 496-token comparisons gave **9.4 / 9.7**
+  tok/s default vs **9.8 / 8.7** with grouped MMA and batched dense. This
+  experiment does not establish an end-to-end win. With experts ablated the
+  existing path still took ~32 s for 496 tokens (~65 ms/token); even free
+  experts alone cannot deliver the target. Ablations change activations and
+  routing, so don't treat their differences as additive phase timings.
+- Some “small ops” are actually matrix multiplies with very little parallelism.
+  In `src/shaders/inkling2.metal`, one `ink2_control` threadgroup streams
+  `[64,4608]` down and two `[2304,64]` F32 matrices: **2.25 MiB per gate**
+  before activation traffic. There are four gates per repeated core application.
+  `ink2_router_topk` assigns one lane a serial 2304-value dot; `ink2_mix`
+  uses only one lane per state for its norm and score. These are specific
+  profiling candidates, not proof of how many milliseconds any one will save.
+
+### Architecture: one model and state layout, two execution schedules
+
+Keep `config.rs` and `model.rs` as the authorities for weights and state.
+Build an ordered schedule from the **execution order** in `forward_chunk`:
+prelude → first core pass → repeated core passes → final block. Each entry
+names the physical weight set, logical KV/conv slot, full/SWA mode and block
+push or pass-boundary operation. Iterating slot IDs numerically is wrong:
+extra core slots are numbered after the original physical layers. Share
+weights across passes; never alias their KV or convolution histories.
+
+**Decode (S=1):** retain one command buffer per step and keep all intermediate
+state on GPU. Use matrix-vector kernels that distribute output rows across
+the GPU, fused gate/up + SiTU for the eight selected experts, slot-weighted
+reduction, and the existing streaming F16 output head. Keep F32 on sensitive
+reductions. Optimize the highest measured cost on the complete token; do not
+route S=1 through a padded prompt GEMM.
+
+**Prefill (S>1):** each application consumes and produces a matrix `[S,2304]`.
+Encode **one operation per stage per application per chunk**, including the
+repeated passes. Organize scratch by lifetime: residual and four block states
+per token, immutable prelude, pass-local message banks, projection scratch,
+then routed FFN scratch. Use offsets/strides rather than copying identical
+SWA inputs three times. Persist only slot histories across chunks; calculate
+the output mix and LM head only for the final requested row. `serve.rs` keeps
+its reset, streaming, thinking/text markers and stop semantics. Start at S=32,
+then compare 64/128 with the *same* graph; size buffers for the selected S.
+
+| Stage | Metal implementation and constraints |
+|---|---|
+| Block mix and recurrent control | SIMD-reduce squared norms and query dots along 2304; reuse immutable block norms within their lifetime. Reuse message rows from the pass banks. Implement the rank-64 down projection and paired gain/forget up projection as row-parallel matvecs for decode and GEMMs for prefill. Preserve the joint RMS of `[cur;msg]`, gate-specific weights, tanh, and newest-first block order. |
+| Dense attention projections | Batch Q/K/V, rel, sinks, output gate, dynamic taps and O over token rows, with the correct input for each. Group dispatches only for compatible type, shape and input. Use existing verified dequants and M1 SIMD-group matrix instructions (no tensor API); F32 accumulation. Measure the actual mixed shapes, including the **24-row** sink projection. Use row kernels for narrow/tail shapes if faster. |
+| Short convolution and attention | For all four conv streams, read an immutable 3-sample prefix plus the current chunk's input. Each `(token,channel)` computes its own 4 taps; commit the last three **inputs** once, including the S<3 case. For attention, read old cache plus staged current K/V with absolute positions. Commit SWA ring writes **after** earlier queries have consumed old rows. Q-tile causal attention over 24 Q / 8 KV heads, dim 128; reproduce clipped Q/R, position scaling, padded relative-distance bin and the zero-value sink in the softmax denominator. Choose tiled vs decode attention from measured sequence lengths. |
+| Router and sparse experts | Project `[S,2304]` to `[S,128]`; select top eight on biased sigmoid scores but normalize **unbiased** selected scores. Preserve tie order. GPU builds per-expert counts, offsets and `(token,slot)` records; exactly `8*S` records, no host round trip. Measure a real bucket-size histogram per pass. Send singleton buckets to the decode-style kernel, small buckets to register-resident multi-vector dots (dequantize once), dense buckets to tiled MMA. Determine crossover by type and shape, including pack/scatter cost. Scatter by `(token,slot)`, reduce eight weighted outputs in fixed slot order, then FFN conv + residual. |
+| Decode hot paths | Benchmark gate/up and down separately on captured routes for IQ1_S/IQ2_* and Q2_0/NVFP4. Compare the current 16-value dequant against the reference's indexed matvec for the same format; measure useful bytes/s and ms/application. For dense weights compare row-parallel F32-input matvec, SIMD-group variants and Q8 activation dots **including quantization cost and accuracy**. Do not assume b12858 uses integer dots on this GPU. Keep the F16 head unless another option wins including load and memory. |
+
+### Implementation order and go/no-go decisions
+
+1. **Make failures visible and profile real computation.** Restored mandatory
+   `[C1]` and the original 2e-4 `[A6]` gate in `test.rs`. On the default path,
+   chunks 2/4/8 matched exactly and all 30 greedy tokens matched b12858.
+   With `INK2_MMA=1 INK2_BATCH_DENSE=1 INK2_MOE_GEMM=1`, `[A6]` failed and
+   chunk errors were **0.528 / 2.864 / 2.864** vs a ceiling of **0.02**,
+   despite the same 30-token match. Diagnose first divergence on identical token
+   IDs: mix/control → projections → attention → router scores/IDs → expert
+   outputs. Try F32 operands where F16 staging changes routing; validate before
+   timing. `DENSE_MMA` now bounds the **weight read** on partial row tiles, not
+   just the output store. Exercise 1/24/63/64/65 rows and chunk/bucket tails
+   with Metal validation, finite-value checks and sentinel buffers.
+2. **Produce a paired baseline and a time budget.** `tools/ink2_bench.py`
+   currently estimates token counts and selects the fastest decode run. Feed
+   both engines the same recorded token IDs (or verify actual IDs including
+   chat framing); teacher-force identical decode tokens at fixed context for
+   phase comparisons. Fix `--inkling2-bench`'s hardcoded `load: 0.00s`.
+   Profile the default path and b12858 with Metal System Trace or supported
+   GPU timestamps. Attribute CPU encode/wait, GPU idle, mix/control, router,
+   dense, expert up/down, conv/attention and head. Split command buffers only
+   for diagnostic runs; reconcile totals with the uninstrumented run to
+   within 10%. Record active pipelines, bucket occupancy and peak allocation.
+3. **Prove one repeated core application before rewriting 48.** Replay real
+   inputs through one full and one SWA application, including all four controls,
+   router, experts and state writes. Implement the chunk schedule from the
+   table; keep the exact per-token Metal path as the oracle. Benchmark S=1,
+   8, 32, 64, 128. Require matching state, router IDs and output on fixtures
+   and ≥2× application speed at S=64 as a *first milestone*. Weight measured
+   costs by actual pass counts: at pp376 the final average allowance is only
+   **~127 µs per application per prompt token** before head/host costs.
+   If the projection cannot fit 6.1 ms/token, identify the largest remaining
+   cost and change that stage before scaling out the rewrite.
+4. **Integrate prefill, then specialize the remaining bottleneck.** Extend
+   the verified slice to all applications and pass boundaries. Check single
+   and multi-chunk prompts, S−1/S/S+1, ring wrap, full cache and reset between
+   unrelated requests. Compare the first decode after prefill as well as final
+   prefill logits. Intermediate throughput milestones: 25 then 60 tok/s at
+   ~376 tokens; neither is parity. If measured expert time dominates, compare
+   adaptive buckets with reference `mul_mm_id_map0`/`mul_mm_id` on identical
+   routes; if control/dense dominates, prioritize their coverage and layout.
+5. **Close decode separately; qualify through the server.** Work down the
+   measured S=1 budget from step 2. First milestone ≤70 ms/token, final
+   budget ~53 ms at short context. Check 160, 376 and 2048 token prefixes and
+   64 generated tokens; report slopes, not just best TG. Retest tokenizer,
+   all kernel fixtures, `[C0]`, mandatory `[C1]`, and the established 30-token
+   greedy oracle. For release use at least five interleaved warm pairs (alternate
+   order), no prefix reuse, one resident engine at a time, same model, context,
+   greedy settings and reasoning effort; report median paired ratios and spread.
+   Benchmark real prompts as well as synthetic PP/TG; time server TTFT and
+   last token directly. Respect the reported M1 Pro recommended Metal working
+   set (~12,713 MB on this machine); report peak memory at 2k/4k, paging and
+   cold-load cost separately. Keep failed variants off.
+
+The plausible advantage over a general engine is specific to this model:
+reuse immutable block and pass data, eliminate the many per-token launches
+inside a prompt, and choose expert kernels from the actual routing distribution.
+The paired server measurement decides whether that advantage exists.
+
+---
+
+## Previous parity plan (2026-12-04; historical)
 
 Scope: UD-IQ2_XXS on the M1 Pro, Metal only. No CPU forward path. The goal is
 measured parity with the Unsloth b12858 binary on the same machine, not

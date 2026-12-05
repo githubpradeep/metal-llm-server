@@ -18,6 +18,7 @@ pub mod forward;
 pub mod iquant_tables;
 pub mod metal_ctx;
 pub mod model;
+pub mod opbench;
 pub mod serve;
 pub mod test;
 

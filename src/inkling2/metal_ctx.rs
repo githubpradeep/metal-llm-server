@@ -3,7 +3,7 @@
 
 use metal::*;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::gguf::ggml_type;
@@ -37,6 +37,11 @@ pub struct InkMetal {
     pub mv8_q4_k: ComputePipelineState,
     pub mv8_q5_k: ComputePipelineState,
     pub mv8_q6_k: ComputePipelineState,
+    pub mv_q6k_vec: ComputePipelineState,
+    pub mix_par: ComputePipelineState,
+    pub ctrl_scale: ComputePipelineState,
+    pub ctrl_down_par: ComputePipelineState,
+    pub ctrl_up_par: ComputePipelineState,
     pub mv8_iq3_xxs: ComputePipelineState,
     pub mv8_iq4_xs: ComputePipelineState,
     pub gu16_iq1_s: ComputePipelineState,
@@ -73,6 +78,20 @@ pub struct InkMetal {
     pub mm_q6_k: ComputePipelineState,
     pub mm_iq3_xxs: ComputePipelineState,
     pub rms_norm_rows: ComputePipelineState,
+    pub mma_f32: ComputePipelineState,
+    pub mma_f16: ComputePipelineState,
+    pub mma_bf16: ComputePipelineState,
+    pub mma_q8_0: ComputePipelineState,
+    pub mma_q4_k: ComputePipelineState,
+    pub mma_q5_k: ComputePipelineState,
+    pub mma_q6_k: ComputePipelineState,
+    pub mma_iq3_xxs: ComputePipelineState,
+    pub mu_iq1_s: ComputePipelineState,
+    pub mu_iq2_xxs: ComputePipelineState,
+    pub mu_iq2_xs: ComputePipelineState,
+    pub mu_iq2_s: ComputePipelineState,
+    pub md_q2_0: ComputePipelineState,
+    pub md_nvfp4: ComputePipelineState,
     pub moe_reduce_slots: ComputePipelineState,
     pub ge16_iq1_s: ComputePipelineState,
     pub ge16_iq2_xxs: ComputePipelineState,
@@ -93,6 +112,14 @@ pub struct InkMetal {
     pub ones_128: Buffer,
     /// compute encoders created so far (dispatch-overhead accounting)
     pub encoders: AtomicUsize,
+    /// Use the simdgroup_matrix MMA tiles for mul_mm (INK2_MMA=1).
+    pub use_mma: AtomicBool,
+    /// Vectorised Q6_K matvec in the reference layout (INK2_MV_VEC, default on).
+    pub use_vec_mv: AtomicBool,
+    /// Parallel mix/control small ops (INK2_PAR_SMALL, default on).
+    pub use_par_small: AtomicBool,
+    /// Rows per warp for the vectorised Q6_K matvec (INK2_MV_RPP, default 2).
+    pub mv_rpp: AtomicUsize,
 }
 
 impl InkMetal {
@@ -145,6 +172,11 @@ impl InkMetal {
         let p_mv8_q4_k = get("ink2_mv8_q4_k");
         let p_mv8_q5_k = get("ink2_mv8_q5_k");
         let p_mv8_q6_k = get("ink2_mv8_q6_k");
+        let p_mv_q6k_vec = get("ink2_mv_q6k_vec");
+        let p_mix_par = get("ink2_mix_par");
+        let p_ctrl_scale = get("ink2_ctrl_scale");
+        let p_ctrl_down_par = get("ink2_ctrl_down_par");
+        let p_ctrl_up_par = get("ink2_ctrl_up_par");
         let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
         let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
         let p_gu_iq1_s_r8 = get("ink2_gu16_iq1_s");
@@ -181,6 +213,20 @@ impl InkMetal {
         let p_mm_q6_k = get("ink2_mm_q6_k");
         let p_mm_iq3_xxs = get("ink2_mm_iq3_xxs");
         let p_rms_norm_rows = get("ink2_rms_norm_rows");
+        let p_mma_f32 = get("ink2_mma_f32");
+        let p_mma_f16 = get("ink2_mma_f16");
+        let p_mma_bf16 = get("ink2_mma_bf16");
+        let p_mma_q8_0 = get("ink2_mma_q8_0");
+        let p_mma_q4_k = get("ink2_mma_q4_k");
+        let p_mma_q5_k = get("ink2_mma_q5_k");
+        let p_mma_q6_k = get("ink2_mma_q6_k");
+        let p_mma_iq3_xxs = get("ink2_mma_iq3_xxs");
+        let p_mu_iq1_s = get("ink2_mu_iq1_s");
+        let p_mu_iq2_xxs = get("ink2_mu_iq2_xxs");
+        let p_mu_iq2_xs = get("ink2_mu_iq2_xs");
+        let p_mu_iq2_s = get("ink2_mu_iq2_s");
+        let p_md_q2_0 = get("ink2_md_q2_0");
+        let p_md_nvfp4 = get("ink2_md_nvfp4");
         let p_moe_reduce_slots = get("ink2_moe_reduce_slots");
         let p_ge16_iq1_s = get("ink2_ge16_iq1_s");
         let p_ge16_iq2_xxs = get("ink2_ge16_iq2_xxs");
@@ -213,6 +259,11 @@ impl InkMetal {
             mv8_q4_k: p_mv8_q4_k,
             mv8_q5_k: p_mv8_q5_k,
             mv8_q6_k: p_mv8_q6_k,
+            mv_q6k_vec: p_mv_q6k_vec,
+            mix_par: p_mix_par,
+            ctrl_scale: p_ctrl_scale,
+            ctrl_down_par: p_ctrl_down_par,
+            ctrl_up_par: p_ctrl_up_par,
             mv8_iq3_xxs: p_mv8_iq3xxs,
             mv8_iq4_xs: p_mv8_iq4xs,
             gu16_iq1_s: p_gu_iq1_s_r8,
@@ -249,6 +300,20 @@ impl InkMetal {
             mm_q6_k: p_mm_q6_k,
             mm_iq3_xxs: p_mm_iq3_xxs,
             rms_norm_rows: p_rms_norm_rows,
+            mma_f32: p_mma_f32,
+            mma_f16: p_mma_f16,
+            mma_bf16: p_mma_bf16,
+            mma_q8_0: p_mma_q8_0,
+            mma_q4_k: p_mma_q4_k,
+            mma_q5_k: p_mma_q5_k,
+            mma_q6_k: p_mma_q6_k,
+            mma_iq3_xxs: p_mma_iq3_xxs,
+            mu_iq1_s: p_mu_iq1_s,
+            mu_iq2_xxs: p_mu_iq2_xxs,
+            mu_iq2_xs: p_mu_iq2_xs,
+            mu_iq2_s: p_mu_iq2_s,
+            md_q2_0: p_md_q2_0,
+            md_nvfp4: p_md_nvfp4,
             moe_reduce_slots: p_moe_reduce_slots,
             ge16_iq1_s: p_ge16_iq1_s,
             ge16_iq2_xxs: p_ge16_iq2_xxs,
@@ -266,6 +331,13 @@ impl InkMetal {
             dummy_dyn,
             ones_128,
             encoders: AtomicUsize::new(0),
+            use_mma: AtomicBool::new(std::env::var("INK2_MMA").map(|v| v == "1").unwrap_or(false)),
+            // Measured neutral on Q6_K (AGENTS.md E33): keep the kernel, default off.
+            use_vec_mv: AtomicBool::new(std::env::var("INK2_MV_VEC").map(|v| v == "1").unwrap_or(false)),
+            use_par_small: AtomicBool::new(std::env::var("INK2_PAR_SMALL").map(|v| v != "0").unwrap_or(true)),
+            mv_rpp: AtomicUsize::new(
+                std::env::var("INK2_MV_RPP").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).clamp(1, 8),
+            ),
         })
     }
 
@@ -346,7 +418,13 @@ impl InkMetal {
             ggml_type::Q8_0 => &self.mv8_q8_0,
             ggml_type::Q4_K => &self.mv8_q4_k,
             ggml_type::Q5_K => &self.mv8_q5_k,
-            ggml_type::Q6_K => &self.mv8_q6_k,
+            ggml_type::Q6_K => {
+                if self.use_vec_mv.load(std::sync::atomic::Ordering::Relaxed) {
+                    &self.mv_q6k_vec
+                } else {
+                    &self.mv8_q6_k
+                }
+            }
             ggml_type::IQ3_XXS => &self.mv8_iq3_xxs,
             ggml_type::IQ4_XS => &self.mv8_iq4_xs,
             other => panic!("ink2 matvec: unsupported weight type {}", other),
@@ -359,6 +437,21 @@ impl InkMetal {
         let n_rows = w.rows as u32;
         enc.set_bytes(3, 4, &in_dim as *const u32 as *const _);
         enc.set_bytes(4, 4, &n_rows as *const u32 as *const _);
+        // Rows per warp for the vectorised Q6_K kernel: fewer rows per warp
+        // means more warps in flight, which is what the streaming matvecs are
+        // bound by (INK2_MV_RPP, default 2).
+        let rpp = self.mv_rpp.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        if w.ty == ggml_type::Q6_K && self.use_vec_mv.load(std::sync::atomic::Ordering::Relaxed) {
+            enc.set_bytes(5, 4, &rpp as *const u32 as *const _);
+            let tg = MTLSize {
+                width: (w.rows as u64 + rpp as u64 - 1) / rpp as u64,
+                height: 1,
+                depth: 1,
+            };
+            let th = MTLSize { width: 32, height: 1, depth: 1 };
+            enc.dispatch_thread_groups(tg, th);
+            return;
+        }
         let tg = MTLSize {
             width: (w.rows as u64 + 7) / 8,
             height: 1,
@@ -379,16 +472,25 @@ impl InkMetal {
         y: &Buffer,
         n_tok: u32,
     ) {
-        let pipe = match w.ty {
-            ggml_type::F32 => &self.mm_f32,
-            ggml_type::F16 => &self.mm_f16,
-            ggml_type::BF16 => &self.mm_bf16,
-            ggml_type::Q8_0 => &self.mm_q8_0,
-            ggml_type::Q4_K => &self.mm_q4_k,
-            ggml_type::Q5_K => &self.mm_q5_k,
-            ggml_type::Q6_K => &self.mm_q6_k,
-            ggml_type::IQ3_XXS => &self.mm_iq3_xxs,
-            other => panic!("ink2 mul_mm: unsupported weight type {}", other),
+        let mma = self.use_mma.load(std::sync::atomic::Ordering::Relaxed) && n_tok >= 4;
+        let pipe = match (w.ty, mma) {
+            (ggml_type::F32, false) => &self.mm_f32,
+            (ggml_type::F16, false) => &self.mm_f16,
+            (ggml_type::BF16, false) => &self.mm_bf16,
+            (ggml_type::Q8_0, false) => &self.mm_q8_0,
+            (ggml_type::Q4_K, false) => &self.mm_q4_k,
+            (ggml_type::Q5_K, false) => &self.mm_q5_k,
+            (ggml_type::Q6_K, false) => &self.mm_q6_k,
+            (ggml_type::IQ3_XXS, false) => &self.mm_iq3_xxs,
+            (ggml_type::F32, true) => &self.mma_f32,
+            (ggml_type::F16, true) => &self.mma_f16,
+            (ggml_type::BF16, true) => &self.mma_bf16,
+            (ggml_type::Q8_0, true) => &self.mma_q8_0,
+            (ggml_type::Q4_K, true) => &self.mma_q4_k,
+            (ggml_type::Q5_K, true) => &self.mma_q5_k,
+            (ggml_type::Q6_K, true) => &self.mma_q6_k,
+            (ggml_type::IQ3_XXS, true) => &self.mma_iq3_xxs,
+            (other, _) => panic!("ink2 mul_mm: unsupported weight type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&w.buf), 0);
@@ -399,9 +501,10 @@ impl InkMetal {
         enc.set_bytes(3, 4, &k as *const u32 as *const _);
         enc.set_bytes(4, 4, &rows as *const u32 as *const _);
         enc.set_bytes(5, 4, &n_tok as *const u32 as *const _);
+        let (row_tile, tok_tile) = if mma { (64u64, 32u64) } else { (8u64, 8u64) };
         let tg = MTLSize {
-            width: (w.rows as u64 + 7) / 8,
-            height: (n_tok as u64 + 7) / 8,
+            width: (w.rows as u64 + row_tile - 1) / row_tile,
+            height: (n_tok as u64 + tok_tile - 1) / tok_tile,
             depth: 1,
         };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
@@ -668,7 +771,8 @@ impl InkMetal {
         stride_blocks: u32,
         stride_cur: u32,
     ) {
-                enc.set_compute_pipeline_state(&self.mix);
+                let par = self.use_par_small.load(std::sync::atomic::Ordering::Relaxed);
+        enc.set_compute_pipeline_state(if par { &self.mix_par } else { &self.mix });
         enc.set_buffer(0, Some(blocks), blocks_off);
         enc.set_bytes(1, 4, &n_blocks as *const u32 as *const _);
         enc.set_buffer(2, Some(cur), cur_off);
@@ -682,7 +786,7 @@ impl InkMetal {
             height: n_tokens as u64,
             depth: 1,
         };
-        let th = MTLSize { width: 32, height: 1, depth: 1 };
+        let th = MTLSize { width: if par { 256 } else { 32 }, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
 
@@ -709,6 +813,56 @@ impl InkMetal {
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Three-dispatch parallel control gate (see ink2_ctrl_* in the shader).
+    /// Bit-compatible with `encode_control` up to f32 reassociation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_control_par(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        cur: &Buffer,
+        cur_off: u64,
+        msg: &Buffer,
+        msg_off: u64,
+        down: &Buffer,
+        gain: &Buffer,
+        forget: &Buffer,
+        out: &Buffer,
+        ginv: &Buffer,
+        h: &Buffer,
+    ) {
+        enc.set_compute_pipeline_state(&self.ctrl_scale);
+        enc.set_buffer(0, Some(cur), cur_off);
+        enc.set_buffer(1, Some(msg), msg_off);
+        enc.set_buffer(2, Some(ginv), 0);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+
+        enc.set_compute_pipeline_state(&self.ctrl_down_par);
+        enc.set_buffer(0, Some(cur), cur_off);
+        enc.set_buffer(1, Some(msg), msg_off);
+        enc.set_buffer(2, Some(down), 0);
+        enc.set_buffer(3, Some(ginv), 0);
+        enc.set_buffer(4, Some(h), 0);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 64, height: 1, depth: 1 },
+            MTLSize { width: 256, height: 1, depth: 1 },
+        );
+
+        enc.set_compute_pipeline_state(&self.ctrl_up_par);
+        enc.set_buffer(0, Some(cur), cur_off);
+        enc.set_buffer(1, Some(msg), msg_off);
+        enc.set_buffer(2, Some(h), 0);
+        enc.set_buffer(3, Some(gain), 0);
+        enc.set_buffer(4, Some(forget), 0);
+        enc.set_buffer(5, Some(out), 0);
+        enc.dispatch_thread_groups(
+            MTLSize { width: (2304u64 + 31) / 32, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -834,12 +988,17 @@ impl InkMetal {
         scales: &Buffer,
         h: &Buffer,
     ) {
-        let pipe = match gate_up.ty {
-            ggml_type::IQ1_S => &self.ge16_iq1_s,
-            ggml_type::IQ2_XXS => &self.ge16_iq2_xxs,
-            ggml_type::IQ2_XS => &self.ge16_iq2_xs,
-            ggml_type::IQ2_S => &self.ge16_iq2_s,
-            other => panic!("ink2 moe gemm up: unsupported type {}", other),
+        let mma = self.use_mma.load(std::sync::atomic::Ordering::Relaxed);
+        let pipe = match (gate_up.ty, mma) {
+            (ggml_type::IQ1_S, false) => &self.ge16_iq1_s,
+            (ggml_type::IQ2_XXS, false) => &self.ge16_iq2_xxs,
+            (ggml_type::IQ2_XS, false) => &self.ge16_iq2_xs,
+            (ggml_type::IQ2_S, false) => &self.ge16_iq2_s,
+            (ggml_type::IQ1_S, true) => &self.mu_iq1_s,
+            (ggml_type::IQ2_XXS, true) => &self.mu_iq2_xxs,
+            (ggml_type::IQ2_XS, true) => &self.mu_iq2_xs,
+            (ggml_type::IQ2_S, true) => &self.mu_iq2_s,
+            (other, _) => panic!("ink2 moe gemm up: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&gate_up.buf), 0);
@@ -848,7 +1007,13 @@ impl InkMetal {
         enc.set_buffer(3, Some(bucket_n), 0);
         enc.set_buffer(4, Some(scales), 0);
         enc.set_buffer(5, Some(h), 0);
-        let tg = MTLSize { width: 128 * ((1152u64 + 7) / 8), height: 1, depth: 1 };
+        // mma: one threadgroup per (expert, 32 fused gate|up rows); scalar: one
+        // threadgroup per (expert, 8 rows)
+        let tg = if mma {
+            MTLSize { width: (gate_up.rows as u64 / 2 + 31) / 32, height: 128, depth: 1 }
+        } else {
+            MTLSize { width: 128 * ((1152u64 + 7) / 8), height: 1, depth: 1 }
+        };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
@@ -865,10 +1030,13 @@ impl InkMetal {
         scales: &Buffer,
         out: &Buffer,
     ) {
-        let pipe = match down.ty {
-            ggml_type::Q2_0 => &self.gd16_q2_0,
-            ggml_type::NVFP4 => &self.gd16_nvfp4,
-            other => panic!("ink2 moe gemm down: unsupported type {}", other),
+        let mma = self.use_mma.load(std::sync::atomic::Ordering::Relaxed);
+        let pipe = match (down.ty, mma) {
+            (ggml_type::Q2_0, false) => &self.gd16_q2_0,
+            (ggml_type::NVFP4, false) => &self.gd16_nvfp4,
+            (ggml_type::Q2_0, true) => &self.md_q2_0,
+            (ggml_type::NVFP4, true) => &self.md_nvfp4,
+            (other, _) => panic!("ink2 moe gemm down: unsupported type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&down.buf), 0);
@@ -877,7 +1045,11 @@ impl InkMetal {
         enc.set_buffer(3, Some(bucket_n), 0);
         enc.set_buffer(4, Some(scales), 0);
         enc.set_buffer(5, Some(out), 0);
-        let tg = MTLSize { width: 128 * ((2304u64 + 7) / 8), height: 1, depth: 1 };
+        let tg = if mma {
+            MTLSize { width: (down.rows as u64 + 63) / 64, height: 128, depth: 1 }
+        } else {
+            MTLSize { width: 128 * ((2304u64 + 7) / 8), height: 1, depth: 1 }
+        };
         let th = MTLSize { width: 128, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }

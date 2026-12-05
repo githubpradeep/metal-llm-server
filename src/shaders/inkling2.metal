@@ -1622,6 +1622,93 @@ MATVEC_NR8(ink2_mv8_iq3_xxs, dchunk_iq3_xxs, 256, 98)
 MATVEC_NR8(ink2_mv8_iq4_xs, dchunk_iq4_xs, 256, 136)
 
 // ===========================================================================
+// Vectorised Q6_K matvec (decode dense path).
+//
+// The MATVEC_NR8 kernels above walk the flattened (block, chunk) space with one
+// lane per 32-value chunk and pay, per weight value: a scale multiply, a
+// `d * s * q` multiply chain, plus a scalar activation load. Measured ~28 GB/s
+// on Q6_K in the op bench, i.e. ALU/issue bound, while the F16 streaming
+// matvec reaches ~142 GB/s on the same GPU.
+//
+// The reference `kernel_mul_mv_q6_K_f32` is structured differently and is the
+// model here:
+//   * 16 lanes split one 256-value block (2 blocks in flight per warp), each
+//     lane owning 16 values, so a block costs 16 masks and 16 FMAs;
+//   * the four per-quarter partial sums are scaled once per quarter (4 scale
+//     multiplies per 16 values instead of one multiply chain per value);
+//   * the lane's 16 activations are hoisted into registers once per block and
+//     reused by every output row of the threadgroup.
+//
+// Same math and same quarter/scale mapping as `dchunk_q6_k`, so results differ
+// only by f32 reassociation.
+
+// Q6_K block: ql[128], qh[64], scales int8[16], d f16 = 210 B per 256 values.
+kernel void ink2_mv_q6k_vec(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant uint &in_dim [[buffer(3)]],
+    constant uint &n_rows [[buffer(4)]],
+    constant uint &rpp [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint nb = in_dim / 256;
+    const uint row0 = tg * rpp;
+    if (row0 >= n_rows) return;
+    const uint tid = lane / 2, ix = lane % 2;
+    const uint ip = tid / 8, il = tid % 8;
+    const uint l0 = 4 * il;
+    const uint is = 8 * ip + l0 / 16;
+    const uint y_o = 128 * ip + l0;
+    const uint ql_o = 64 * ip + l0;
+    const uint qh_o = 32 * ip + l0;
+    const uint row_bytes = nb * 210;
+
+    float acc[NR8];
+    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;
+    // rows this threadgroup really owns: predicated (not `break`) so the row
+    // loop still unrolls and its independent loads overlap
+    const uint nr = min(rpp, n_rows - row0);
+
+    for (uint b = ix; b < nb; b += 2) {
+        // this lane's 16 activations for the block, reused by every row
+        device const float *yp = x + b * 256 + y_o;
+        float yl[16];
+        for (uint l = 0; l < 4; ++l) {
+            yl[4 * l + 0] = yp[l + 0];
+            yl[4 * l + 1] = yp[l + 32];
+            yl[4 * l + 2] = yp[l + 64];
+            yl[4 * l + 3] = yp[l + 96];
+        }
+        for (uint r = 0; r < 8; ++r) {
+            if (r >= nr) break;
+            device const uchar *blk = w + (size_t)(row0 + r) * row_bytes + (size_t)b * 210;
+            device const uchar *q1 = blk + ql_o;
+            device const uchar *q2 = q1 + 32;
+            device const uchar *qh = blk + 128 + qh_o;
+            device const uchar *sc = blk + 192 + is;
+            const float d = f16le(blk + 208);
+            float4 sums = float4(0.0f);
+            for (uint l = 0; l < 4; ++l) {
+                sums.x += yl[4 * l + 0] * (float)((int)((q1[l] & 0x0F) | ((qh[l] & 0x03) << 4)) - 32);
+                sums.y += yl[4 * l + 1] * (float)((int)((q2[l] & 0x0F) | ((qh[l] & 0x0C) << 2)) - 32);
+                sums.z += yl[4 * l + 2] * (float)((int)((q1[l] >> 4) | (qh[l] & 0x30)) - 32);
+                sums.w += yl[4 * l + 3] * (float)((int)((q2[l] >> 4) | ((qh[l] & 0xC0) >> 2)) - 32);
+            }
+            acc[r] += d * (sums.x * (float)(int8_t)sc[0] + sums.y * (float)(int8_t)sc[2]
+                         + sums.z * (float)(int8_t)sc[4] + sums.w * (float)(int8_t)sc[6]);
+        }
+    }
+
+    for (uint r = 0; r < 8; ++r) {
+        if (r >= nr) break;
+        float s = simd_sum(acc[r]);
+        if (lane == 0) y[row0 + r] = s;
+    }
+}
+
+// ===========================================================================
 // Matvecs: y[row] = dot(x, W_row).  grid: (rows,) x 32 (one simdgroup).
 // One thread owns whole quant blocks at indices tid, tid+32, ...
 
@@ -2286,6 +2373,192 @@ kernel void ink2_control(
     }
 }
 
+
+// ===========================================================================
+// Parallel small ops (decode critical path).
+//
+// The op bench put `ink2_mix` at ~0.13 ms and `ink2_control` at ~0.18 ms per
+// call, 96 and ~96 calls per token respectively - about a third of the decode
+// token. Neither kernel is moving many bytes (46 KB and 2.25 MB); they are
+// latency-bound because they run in one threadgroup and let only `n_states`
+// (<=5) or 64 lanes take part in a 2304- or 4608-long dot.
+//
+// These variants keep the arithmetic (and its association) of the kernels
+// above, but spread each dot over 256 threads (or one lane per output row) with
+// simd + threadgroup reduction, and compute the state norms and query scores in
+// a single pass over each state.
+//
+//   ink2_mix_par      : one 256-thread threadgroup per (token, query)
+//   ink2_ctrl_scale   : joint rms of [cur; msg] (unchanged math)
+//   ink2_ctrl_down_par: one threadgroup per rank row t, 256 threads
+//   ink2_ctrl_up_par  : one warp-per-32-rows, float4 loads per row
+
+// max states a mix sees: 4 block-residual entries + cur
+#define MIX_MAX_STATES 5
+
+kernel void ink2_mix_par(
+    device const float *blocks [[buffer(0)]],     // [n_tok][4][2304]
+    constant uint &n_blocks [[buffer(1)]],
+    device const float *cur [[buffer(2)]],        // [n_tok][2304]
+    device const float *queries [[buffer(3)]],    // [nq, 2304]
+    device float *out [[buffer(4)]],              // [n_tok][nq][2304]
+    constant uint &nq [[buffer(5)]],
+    constant uint &stride_blocks [[buffer(6)]],
+    constant uint &stride_cur [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint qi = tg.x;
+    device const float *blk = blocks + (size_t)tg.y * stride_blocks;
+    device const float *curp = cur + (size_t)tg.y * stride_cur;
+    const uint n_states = n_blocks + 1;
+
+    device const float *states[MIX_MAX_STATES];
+    for (uint s = 0; s < MIX_MAX_STATES; ++s) {
+        // state s < n_blocks is block (n_blocks-1-s): newest block first
+        states[s] = (s < n_blocks) ? (blk + (size_t)(n_blocks - 1 - s) * N_EMBD)
+                                   : curp;
+    }
+    device const float *qq = queries + (size_t)qi * N_EMBD;
+
+    // one pass over the dims: both |state|^2 and q.state per state
+    threadgroup float part_sq[8][MIX_MAX_STATES];
+    threadgroup float part_qs[8][MIX_MAX_STATES];
+    float sq[MIX_MAX_STATES];
+    float qs[MIX_MAX_STATES];
+    for (uint s = 0; s < MIX_MAX_STATES; ++s) { sq[s] = 0.0f; qs[s] = 0.0f; }
+    for (uint i = tid; i < N_EMBD; i += 256) {
+        const float qv = qq[i];
+        for (uint s = 0; s < MIX_MAX_STATES; ++s) {
+            if (s < n_states) {
+                const float v = states[s][i];
+                sq[s] += v * v;
+                qs[s] += qv * v;
+            }
+        }
+    }
+    for (uint s = 0; s < MIX_MAX_STATES; ++s) {
+        float a = simd_sum(sq[s]);
+        float b = simd_sum(qs[s]);
+        if (lane == 0) { part_sq[sg][s] = a; part_qs[sg][s] = b; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float inv[MIX_MAX_STATES];
+    threadgroup float probs[MIX_MAX_STATES];
+    if (tid == 0) {
+        for (uint s = 0; s < n_states; ++s) {
+            float ss = 0.0f, sv = 0.0f;
+            for (uint w = 0; w < 8; ++w) { ss += part_sq[w][s]; sv += part_qs[w][s]; }
+            inv[s] = rsqrt(ss / (float)N_EMBD + RMS_EPS);
+            probs[s] = sv * inv[s] * kMixScale;
+        }
+        float mx = -INFINITY;
+        for (uint s = 0; s < n_states; ++s) mx = max(mx, probs[s]);
+        float sum = 0.0f;
+        for (uint s = 0; s < n_states; ++s) { probs[s] = exp(probs[s] - mx); sum += probs[s]; }
+        for (uint s = 0; s < n_states; ++s) probs[s] /= sum;
+        // fold the normalisation into the softmax weights: out = sum_s w_s * s
+        for (uint s = 0; s < n_states; ++s) probs[s] *= inv[s];
+        for (uint s = n_states; s < MIX_MAX_STATES; ++s) probs[s] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *o = out + (size_t)(tg.y * nq + qi) * N_EMBD;
+    for (uint i = tid; i < N_EMBD; i += 256) {
+        float a = 0.0f;
+        for (uint s = 0; s < MIX_MAX_STATES; ++s) {
+            if (s < n_states) a += probs[s] * states[s][i];
+        }
+        o[i] = a;
+    }
+}
+
+// joint rms of [cur; msg] - same math as the serial control kernel
+kernel void ink2_ctrl_scale(
+    device const float *cur [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device float *ginv [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[8];
+    float ss = 0.0f;
+    for (uint i = tid; i < N_EMBD; i += 256) ss += cur[i] * cur[i] + msg[i] * msg[i];
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        ginv[0] = rsqrt(total / (2.0f * (float)N_EMBD) + RMS_EPS);
+    }
+}
+
+// h[t] = inv * down[t] . [cur; msg]; one threadgroup per rank row, 256 threads
+kernel void ink2_ctrl_down_par(
+    device const float *cur [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device const float *down [[buffer(2)]],       // [64, 2*N_EMBD] rows
+    device const float *ginv [[buffer(3)]],
+    device float *h [[buffer(4)]],                // [64]
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[8];
+    device const float *drow = down + (size_t)t * 2 * N_EMBD;
+    float acc = 0.0f;
+    for (uint i = tid; i < N_EMBD; i += 256) {
+        acc += drow[i] * cur[i];
+        acc += drow[N_EMBD + i] * msg[i];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        h[t] = total * ginv[0];
+    }
+}
+
+// out[j] = cur[j]*(1-tanh(f.h)) + msg[j]*tanh(g.h); 32 rows per warp
+kernel void ink2_ctrl_up_par(
+    device const float *cur [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device const float *h [[buffer(2)]],          // [64]
+    device const float *gain [[buffer(3)]],       // [N_EMBD, 64] rows
+    device const float *forget [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float hs[64];
+    for (uint i = lane; i < 16; ++i) {
+        *(threadgroup float4 *)(hs + i * 4) = *(device const float4 *)(h + i * 4);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint j = tg * 32 + lane;
+    if (j >= N_EMBD) return;
+    device const float4 *grow = (device const float4 *)(gain + (size_t)j * 64);
+    device const float4 *frow = (device const float4 *)(forget + (size_t)j * 64);
+    float gacc = 0.0f, facc = 0.0f;
+    for (uint i = 0; i < 16; ++i) {
+        float4 g = grow[i];
+        float4 f = frow[i];
+        float4 hv = *(threadgroup float4 *)(hs + i * 4);
+        gacc += g.x * hv.x + g.y * hv.y + g.z * hv.z + g.w * hv.w;
+        facc += f.x * hv.x + f.y * hv.y + f.z * hv.z + f.w * hv.w;
+    }
+    out[j] = cur[j] * (1.0f - tanh(facc)) + msg[j] * tanh(gacc);
+}
+
 // ===========================================================================
 // Router: sigmoid gating, top-8 on (sigmoid + bias), weights normalized then
 // scaled by expert_weights_scale.  grid: (1,) x 128
@@ -2813,7 +3086,7 @@ kernel void ink2_sigmoid_mul(device const float *a [[buffer(0)]],
 // grid: (N_EXPERT * ceil(N_FF / 8),) per layer.
 
 #define MOE_TS 8            // tokens per sub-batch
-#define MAXT 64             // capacity of one expert bucket (chunk size)
+#define MAXT 128            // capacity of one expert bucket (chunk size)
 
 #define MOE_GEMM_UP(name, DEQ, BLK_ELEMS, BLK_BYTES, KT)                              \
 kernel void name(                                                                          \
@@ -2976,6 +3249,215 @@ kernel void name(                                                               
 
 MOE_GEMM_DOWN(ink2_gd16_q2_0, dequant_q2_0, 64, 18, 64)
 MOE_GEMM_DOWN(ink2_gd16_nvfp4, dequant_nvfp4, 64, 36, 64)
+
+// ---------------------------------------------------------------------------
+// P2: grouped expert GEMM on MMA tiles.
+//
+// E30 built this with scalar dots and it lost (8.0-9.3 vs 10.5 tok/s): the
+// weights made a round trip through threadgroup memory for every K-tile and the
+// per-tile scalar inner loop (3-4 barriers, one FMA per load) ate the dequant
+// saving. Same tile machinery as the dense MMA GEMM now: the weights are
+// dequantised once per (expert, row tile) into half threadgroup memory and the
+// whole bucket of tokens is multiplied against them with 8x8x8 MMA.
+//
+// Two differences from the per-token expert kernels:
+//   * dequantisation is paid once per expert bucket, not once per token
+//   * the token tile is 32 wide, so short buckets (1-8 tokens) still cost one
+//     MMA pass - the MMA is cheap, the weight read is what costs
+//
+// up:   h[(tok*N_TOPK+slot)][row] = situ(sc*gate_e[row].x, sc*up_e[row].x)
+//       one threadgroup per (expert, 32 rows); gate and up rows are fused so
+//       the 2*N_FF intermediate never reaches device memory
+// down: per_slot[(tok*N_TOPK+slot)][row] = sc * down_e[row].h
+
+#define MOE_GU_BR 32    // up: weight rows per threadgroup (gate and up fused)
+#define MOE_DN_BR 64    // down: weight rows per threadgroup
+#define MOE_MT 32       // tokens per MMA pass (one token tile)
+
+#define MOE_MMA_UP(name, DEQ, BLK_ELEMS, BLK_BYTES)                                       \
+kernel void name(                                                                          \
+    device const uchar *blob [[buffer(0)]],     /* [n_expert][2*N_FF, N_EMBD] */            \
+    device const float *x [[buffer(1)]],        /* [S][N_EMBD] */                           \
+    device const int32_t *bucket_ids [[buffer(2)]],                                         \
+    device const uint *bucket_n [[buffer(3)]],                                              \
+    device const float *scales [[buffer(4)]],                                               \
+    device float *h [[buffer(5)]],              /* [S*N_TOPK][N_FF] */                      \
+    uint2 tgg [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]],                                               \
+    uint sg [[simdgroup_index_in_threadgroup]])                                             \
+{                                                                                           \
+    const uint row0 = tgg.x * MOE_GU_BR;                                                    \
+    const uint e = tgg.y;                                                                   \
+    const uint n_tok = min(bucket_n[e], (uint)MAXT);                                         \
+    if (row0 >= N_FF || n_tok == 0) return;                                                 \
+    threadgroup half wt[2][32][MOE_GU_BR];   /* gate|up, k-major (4 KB) */                   \
+    threadgroup half xt[MOE_MT][32];         /* activations (2 KB) */                        \
+    threadgroup float cg[MOE_MT][MOE_GU_BR]; /* gate tile (4 KB) */                          \
+    threadgroup float cu[MOE_MT][MOE_GU_BR]; /* up tile   (4 KB) */                          \
+    const uint nb_blocks = N_EMBD / BLK_ELEMS;                                               \
+    device const uchar *eb = blob + (size_t)e * 2 * N_FF * nb_blocks * BLK_BYTES;             \
+    const uint rq = sg / 2, tq = sg % 2;                                                     \
+    const float sc = scales[e];                                                              \
+    for (uint t0 = 0; t0 < n_tok; t0 += MOE_MT) {                                            \
+        const uint nt = min((uint)MOE_MT, n_tok - t0);                                       \
+        /* bucket tokens are 1-8 per expert, so skip empty MMA token fragments */              \
+        const uint tf = nt > tq * 16 ? min(2u, (nt - tq * 16 + 7) / 8) : 0;                   \
+        simdgroup_float8x8 mg[4], mu[4];                                                     \
+        for (uint i = 0; i < 4; ++i) {                                                       \
+            mg[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);                            \
+            mu[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);                            \
+        }                                                                                    \
+        for (uint kt = 0; kt < N_EMBD / 32; ++kt) {                                          \
+            const uint ib = (kt * 32) / BLK_ELEMS;                                           \
+            const uint il0 = ((kt * 32) % BLK_ELEMS) / 16;                                   \
+            /* gate and up rows of this tile, two 16-value chunks per k-tile */              \
+            for (uint i = tid; i < 2 * MOE_GU_BR * 2; i += 128) {                            \
+                uint hu = i / (MOE_GU_BR * 2);                                               \
+                uint r = (i / 2) % MOE_GU_BR;                                                \
+                uint g = i % 2;                                                              \
+                device const uchar *rowp = eb + (size_t)(hu * N_FF + row0 + r) * nb_blocks * BLK_BYTES; \
+                float4x4 reg;                                                                \
+                DEQ(rowp + (size_t)ib * BLK_BYTES, il0 + g, reg);                            \
+                for (uint q = 0; q < 4; ++q) {                                               \
+                    wt[hu][g * 16 + q * 4 + 0][r] = (half)reg[q][0];                         \
+                    wt[hu][g * 16 + q * 4 + 1][r] = (half)reg[q][1];                         \
+                    wt[hu][g * 16 + q * 4 + 2][r] = (half)reg[q][2];                         \
+                    wt[hu][g * 16 + q * 4 + 3][r] = (half)reg[q][3];                         \
+                }                                                                            \
+            }                                                                                \
+            for (uint i = tid; i < MOE_MT * 32; i += 128) {                                  \
+                uint tt = i / 32, kk = i % 32;                                               \
+                float v = 0.0f;                                                              \
+                if (tt < nt) {                                                               \
+                    uint tok = (uint)bucket_ids[e * MAXT + t0 + tt] & 0xFFFFFFu;             \
+                    v = x[(size_t)tok * N_EMBD + kt * 32 + kk];                              \
+                }                                                                            \
+                xt[tt][kk] = (half)v;                                                        \
+            }                                                                                \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+            for (uint kk = 0; kk < 4; ++kk) {                                                \
+                simdgroup_half8x8 mr[2][2], mt[2];       /* [hu][row frag] */                \
+                for (uint i = 0; i < 2; ++i) {                                               \
+                    simdgroup_load(mr[0][i], &wt[0][kk * 8][rq * 16 + i * 8], MOE_GU_BR);    \
+                    simdgroup_load(mr[1][i], &wt[1][kk * 8][rq * 16 + i * 8], MOE_GU_BR);    \
+                }                                                                            \
+                for (uint i = 0; i < 2; ++i)                                                 \
+                    simdgroup_load(mt[i], &xt[tq * 16 + i * 8][kk * 8], 32);                 \
+                for (uint i = 0; i < 4; ++i) {                                               \
+                    if (i / 2 < tf) {                                                        \
+                        simdgroup_multiply_accumulate(mg[i], mt[i / 2], mr[0][i % 2], mg[i]); \
+                        simdgroup_multiply_accumulate(mu[i], mt[i / 2], mr[1][i % 2], mu[i]); \
+                    }                                                                        \
+                }                                                                            \
+            }                                                                                \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+        }                                                                                    \
+        for (uint i = 0; i < 4; ++i) {                                                       \
+            simdgroup_store(mg[i], &cg[tq * 16 + 8 * (i / 2)][rq * 16 + 8 * (i % 2)], MOE_GU_BR, 0, false); \
+            simdgroup_store(mu[i], &cu[tq * 16 + 8 * (i / 2)][rq * 16 + 8 * (i % 2)], MOE_GU_BR, 0, false); \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (uint i = tid; i < MOE_MT * MOE_GU_BR; i += 128) {                               \
+            uint tt = i / MOE_GU_BR, r = i % MOE_GU_BR;                                      \
+            if (tt < nt) {                                                                   \
+                uint packed = (uint)bucket_ids[e * MAXT + t0 + tt];                          \
+                uint tok = packed & 0xFFFFFFu, slot = packed >> 24;                          \
+                h[((size_t)tok * N_TOPK + slot) * N_FF + row0 + r] =                         \
+                    situ(sc * cg[tt][r], sc * cu[tt][r]);                                    \
+            }                                                                                \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+    }                                                                                        \
+}
+
+#define MOE_MMA_DOWN(name, DEQ, BLK_ELEMS, BLK_BYTES)                                     \
+kernel void name(                                                                          \
+    device const uchar *blob [[buffer(0)]],     /* [n_expert][N_EMBD, N_FF] */              \
+    device const float *h [[buffer(1)]],        /* [S*N_TOPK][N_FF] */                      \
+    device const int32_t *bucket_ids [[buffer(2)]],                                         \
+    device const uint *bucket_n [[buffer(3)]],                                              \
+    device const float *scales [[buffer(4)]],                                               \
+    device float *out [[buffer(5)]],            /* [S*N_TOPK][N_EMBD] */                    \
+    uint2 tgg [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]],                                               \
+    uint sg [[simdgroup_index_in_threadgroup]])                                             \
+{                                                                                           \
+    const uint row0 = tgg.x * MOE_DN_BR;                                                    \
+    const uint e = tgg.y;                                                                   \
+    const uint n_tok = min(bucket_n[e], (uint)MAXT);                                         \
+    if (row0 >= N_EMBD || n_tok == 0) return;                                               \
+    threadgroup half wt[32][MOE_DN_BR];      /* k-major (4 KB) */                            \
+    threadgroup half xt[MOE_MT][32];         /* activations (2 KB) */                        \
+    threadgroup float ct[MOE_MT][MOE_DN_BR]; /* staged output (8 KB) */                      \
+    const uint nb_blocks = N_FF / BLK_ELEMS;                                                 \
+    device const uchar *eb = blob + (size_t)e * N_EMBD * nb_blocks * BLK_BYTES;               \
+    const uint rq = sg / 2, tq = sg % 2;                                                     \
+    const float sc = scales[e];                                                              \
+    for (uint t0 = 0; t0 < n_tok; t0 += MOE_MT) {                                            \
+        const uint nt = min((uint)MOE_MT, n_tok - t0);                                       \
+        const uint tf = nt > tq * 16 ? min(2u, (nt - tq * 16 + 7) / 8) : 0;                   \
+        simdgroup_float8x8 mc[8];                                                            \
+        for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);   \
+        for (uint kt = 0; kt < N_FF / 32; ++kt) {                                            \
+            const uint ib = (kt * 32) / BLK_ELEMS;                                           \
+            const uint il0 = ((kt * 32) % BLK_ELEMS) / 16;                                   \
+            for (uint i = tid; i < MOE_DN_BR * 2; i += 128) {                                \
+                uint r = i / 2, g = i % 2;                                                   \
+                device const uchar *rowp = eb + (size_t)(row0 + r) * nb_blocks * BLK_BYTES;   \
+                float4x4 reg;                                                                \
+                DEQ(rowp + (size_t)ib * BLK_BYTES, il0 + g, reg);                            \
+                for (uint q = 0; q < 4; ++q) {                                               \
+                    wt[g * 16 + q * 4 + 0][r] = (half)reg[q][0];                             \
+                    wt[g * 16 + q * 4 + 1][r] = (half)reg[q][1];                             \
+                    wt[g * 16 + q * 4 + 2][r] = (half)reg[q][2];                             \
+                    wt[g * 16 + q * 4 + 3][r] = (half)reg[q][3];                             \
+                }                                                                            \
+            }                                                                                \
+            for (uint i = tid; i < MOE_MT * 32; i += 128) {                                  \
+                uint tt = i / 32, kk = i % 32;                                               \
+                float v = 0.0f;                                                              \
+                if (tt < nt) {                                                               \
+                    uint packed = (uint)bucket_ids[e * MAXT + t0 + tt];                      \
+                    uint tok = packed & 0xFFFFFFu, slot = packed >> 24;                      \
+                    v = h[((size_t)tok * N_TOPK + slot) * N_FF + kt * 32 + kk];              \
+                }                                                                            \
+                xt[tt][kk] = (half)v;                                                        \
+            }                                                                                \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+            for (uint kk = 0; kk < 4; ++kk) {                                                \
+                simdgroup_half8x8 mr[4], mt[2];                                              \
+                for (uint i = 0; i < 4; ++i)                                                 \
+                    simdgroup_load(mr[i], &wt[kk * 8][rq * 32 + i * 8], MOE_DN_BR);          \
+                for (uint i = 0; i < 2; ++i)                                                 \
+                    simdgroup_load(mt[i], &xt[tq * 16 + i * 8][kk * 8], 32);                 \
+                for (uint i = 0; i < 8; ++i) {                                               \
+                    if (i / 4 < tf)                                                          \
+                        simdgroup_multiply_accumulate(mc[i], mt[i / 4], mr[i % 4], mc[i]);   \
+                }                                                                            \
+            }                                                                                \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+        }                                                                                    \
+        for (uint i = 0; i < 8; ++i)                                                         \
+            simdgroup_store(mc[i], &ct[tq * 16 + 8 * (i / 4)][rq * 32 + 8 * (i % 4)], MOE_DN_BR, 0, false); \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (uint i = tid; i < MOE_MT * MOE_DN_BR; i += 128) {                               \
+            uint tt = i / MOE_DN_BR, r = i % MOE_DN_BR;                                      \
+            if (tt < nt) {                                                                   \
+                uint packed = (uint)bucket_ids[e * MAXT + t0 + tt];                          \
+                uint tok = packed & 0xFFFFFFu, slot = packed >> 24;                          \
+                out[((size_t)tok * N_TOPK + slot) * N_EMBD + row0 + r] = sc * ct[tt][r];     \
+            }                                                                                \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+    }                                                                                        \
+}
+
+MOE_MMA_UP(ink2_mu_iq1_s, dequant_iq1_s, 256, 50)
+MOE_MMA_UP(ink2_mu_iq2_xxs, dequant_iq2_xxs, 256, 66)
+MOE_MMA_UP(ink2_mu_iq2_xs, dequant_iq2_xs, 256, 74)
+MOE_MMA_UP(ink2_mu_iq2_s, dequant_iq2_s, 256, 82)
+MOE_MMA_DOWN(ink2_md_q2_0, dequant_q2_0, 64, 18)
+MOE_MMA_DOWN(ink2_md_nvfp4, dequant_nvfp4, 64, 36)
 
 
 // ===========================================================================
@@ -3143,3 +3625,113 @@ DENSE_MM(ink2_mm_q4_k, deq32_q4_k, 256, 144)
 DENSE_MM(ink2_mm_q5_k, deq32_q5_k, 256, 176)
 DENSE_MM(ink2_mm_q6_k, deq32_q6_k, 256, 210)
 DENSE_MM(ink2_mm_iq3_xxs, deq32_iq3_xxs, 256, 98)
+
+
+// ===========================================================================
+// P1b: MMA dense GEMM (prefill).
+//
+// Port of llama.cpp's portable kernel_mul_mm tile (the simdgroup_matrix branch,
+// not the mpp::tensor_ops one, which needs an Apple7+/mpp build).
+//
+// Geometry: 64 weight rows x 32 tokens per threadgroup, K tile 32, 128 threads
+// = 4 simdgroups. Each simdgroup owns a 32-row x 16-token quadrant, i.e. 8
+// simdgroup_matrix<float,8,8> accumulators (mc[8]).
+//
+// Why: the scalar tile below (ink2_mm_*) measured ~38 GFLOP/s - one float read
+// from threadgroup memory per FMA - so the 8x weight-traffic saving was spent
+// on an 8x slower inner loop and per-token time equalled the matvec
+// (AGENTS.md E31). Here the inner product is a real 8x8x8 MMA.
+//
+// Weights are dequantised to half into threadgroup memory, k-major ([k][row]),
+// so a B fragment loads with a plain row stride; activations are f32 in device
+// memory and are cast to half per tile ([token][k]).
+//
+// grid: (ceil(rows / 64), ceil(n_tok / 32)), threads: 128
+
+#define MMA_BR 64
+#define MMA_BT 32
+#define MMA_BK 32
+
+#define DENSE_MMA(name, DEQ32, BLK_ELEMS, BLK_BYTES)                                     \
+kernel void name(                                                                        \
+    device const uchar *w [[buffer(0)]],        /* [rows][K] quantised */                 \
+    device const float *x [[buffer(1)]],        /* [n_tok][K] */                          \
+    device float *y [[buffer(2)]],              /* [n_tok][rows] */                       \
+    constant uint &K [[buffer(3)]],                                                      \
+    constant uint &rows [[buffer(4)]],                                                   \
+    constant uint &n_tok [[buffer(5)]],                                                  \
+    uint2 tg [[threadgroup_position_in_grid]],                                           \
+    uint tid [[thread_index_in_threadgroup]],                                            \
+    uint sg [[simdgroup_index_in_threadgroup]])                                          \
+{                                                                                        \
+    const uint row0 = tg.x * MMA_BR;                                                      \
+    const uint t0   = tg.y * MMA_BT;                                                      \
+    if (row0 >= rows || t0 >= n_tok) return;                                              \
+    threadgroup half wt[MMA_BK][MMA_BR];   /* dequantised weights, k-major   (4 KB) */    \
+    threadgroup half xt[MMA_BT][MMA_BK];   /* activations, token-major      (2 KB) */     \
+    threadgroup float ct[MMA_BT][MMA_BR];  /* staged output for partial tiles (8 KB) */   \
+    const uint nb = K / BLK_ELEMS;                                                        \
+    const uint cpb = BLK_ELEMS / 32;                                                      \
+    const uint rq = sg / 2;   /* quadrant: 32 weight rows */                              \
+    const uint tq = sg % 2;   /* quadrant: 16 tokens */                                   \
+    /* token fragments this quadrant actually has (1..2) */                               \
+    const uint tleft = n_tok - t0;                                                         \
+    const uint tf = tleft > tq * 16 ? min(2u, (tleft - tq * 16 + 7) / 8) : 0;              \
+    simdgroup_float8x8 mc[8];                                                             \
+    for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);    \
+    for (uint kt = 0; kt < K / MMA_BK; ++kt) {                                            \
+        /* one 32-value chunk per weight row, so the tile never straddles a block */      \
+        const uint cb0 = (kt * MMA_BK) / 32;                                              \
+        for (uint i = tid; i < MMA_BR; i += 128) {                                        \
+            float vals[32];                                                               \
+            /* A tail column has no output; duplicate the last valid weight row. */       \
+            uint row = min(row0 + i, rows - 1);                                           \
+            DEQ32(w + (size_t)row * nb * BLK_BYTES + (size_t)(cb0 / cpb) * BLK_BYTES, cb0 % cpb, vals); \
+            for (uint u = 0; u < 32; ++u) wt[u][i] = (half)vals[u];                       \
+        }                                                                                 \
+        for (uint i = tid; i < MMA_BT * MMA_BK; i += 128) {                               \
+            uint tt = i / MMA_BK, kk = i % MMA_BK;                                        \
+            uint tok = t0 + tt;                                                           \
+            xt[tt][kk] = (half)(tok < n_tok ? x[(size_t)tok * K + kt * MMA_BK + kk] : 0.0f); \
+        }                                                                                 \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                  \
+        for (uint kk = 0; kk < MMA_BK / 8; ++kk) {                                        \
+            simdgroup_half8x8 mr[4], mt[2];   /* 32 weight rows, 16 tokens */            \
+            for (uint i = 0; i < 4; ++i)                                                  \
+                simdgroup_load(mr[i], &wt[kk * 8][rq * 32 + i * 8], MMA_BR);              \
+            for (uint i = 0; i < 2; ++i)                                                  \
+                simdgroup_load(mt[i], &xt[tq * 16 + i * 8][kk * 8], MMA_BK);              \
+            /* only the token fragments this tile actually has: a short chunk      \
+               (n_tok < 32) must not pay for a full 32-token MMA sweep */           \
+            for (uint i = 0; i < 8; ++i) {                                                \
+                if (i / 4 < tf)                                                           \
+                    simdgroup_multiply_accumulate(mc[i], mt[i / 4], mr[i % 4], mc[i]);     \
+            }                                                                             \
+        }                                                                                 \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                  \
+    }                                                                                     \
+    if (t0 + MMA_BT <= n_tok && row0 + MMA_BR <= rows) {                                  \
+        device float *C = y + (size_t)(t0 + tq * 16) * rows + (row0 + rq * 32);           \
+        for (uint i = 0; i < 8; ++i)                                                      \
+            simdgroup_store(mc[i], C + 8 * (i % 4) + 8 * rows * (i / 4), rows, 0, false);  \
+    } else {                                                                              \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                  \
+        for (uint i = 0; i < 8; ++i)                                                      \
+            simdgroup_store(mc[i], &ct[tq * 16 + 8 * (i / 4)][rq * 32 + 8 * (i % 4)], MMA_BR, 0, false); \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                  \
+        for (uint i = tid; i < MMA_BT * MMA_BR; i += 128) {                               \
+            uint tt = i / MMA_BR, r = i % MMA_BR;                                         \
+            if (t0 + tt < n_tok && row0 + r < rows)                                       \
+                y[(size_t)(t0 + tt) * rows + row0 + r] = ct[tt][r];                       \
+        }                                                                                 \
+    }                                                                                     \
+}
+
+DENSE_MMA(ink2_mma_f32, deq32_f32, 32, 128)
+DENSE_MMA(ink2_mma_f16, deq32_f16, 32, 64)
+DENSE_MMA(ink2_mma_bf16, deq32_bf16, 32, 64)
+DENSE_MMA(ink2_mma_q8_0, deq32_q8_0, 32, 34)
+DENSE_MMA(ink2_mma_q4_k, deq32_q4_k, 256, 144)
+DENSE_MMA(ink2_mma_q5_k, deq32_q5_k, 256, 176)
+DENSE_MMA(ink2_mma_q6_k, deq32_q6_k, 256, 210)
+DENSE_MMA(ink2_mma_iq3_xxs, deq32_iq3_xxs, 256, 98)

@@ -338,6 +338,13 @@ fn main() {
         }
         return;
     }
+    // Isolated per-op timings for the decode token (see opbench.rs).
+    if args.iter().any(|a| a == "--ink2-op-bench") {
+        let mut model = inkling2::Inkling2GpuModel::load(&model_dir, 2048)
+            .unwrap_or_else(|e| panic!("load failed: {e}"));
+        inkling2::opbench::run(&mut model);
+        return;
+    }
     // Microbenchmark: tiled mul_mm vs one matvec per token, on a real tensor.
     if args.iter().any(|a| a == "--ink2-mm-bench") {
         let mut model = inkling2::Inkling2GpuModel::load(&model_dir, 1024)
@@ -345,7 +352,7 @@ fn main() {
         let metal = model.metal.clone();
         let w = model.layers[0].wq.clone();
         println!("tensor: q [{} rows x {} in, {:?}]", w.rows, w.in_dim, crate::gguf::ggml_type_name(w.ty));
-        for n_tok in [1usize, 4, 8, 16] {
+        for n_tok in [1usize, 4, 8, 16, 32, 64] {
             let x = metal.new_buffer_f32(n_tok * w.in_dim);
             let y = metal.new_buffer_f32(n_tok * w.rows);
             let iters = 20;
