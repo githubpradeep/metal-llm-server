@@ -2559,6 +2559,78 @@ kernel void ink2_ctrl_up_par(
     out[j] = cur[j] * (1.0f - tanh(facc)) + msg[j] * tanh(gacc);
 }
 
+
+// ===========================================================================
+// Parallel router (decode critical path).
+//
+// `ink2_router_topk` runs in one threadgroup of 128 threads: one lane per
+// expert, each lane reducing 2304 values serially (1.18 MB read through a
+// single threadgroup, ~12 GB/s measured, 0.097 ms per call, 48 calls per
+// token). Split it the same way as the control gate:
+//
+//   ink2_router_proj : one 256-thread threadgroup per expert -> sig[128]
+//   ink2_router_sel  : the original 128-lane selection, over sig[]
+//
+// The selection is kept byte-identical (strictly-greater max scan, lowest index
+// wins ties, unbiased sigmoid weights normalised then scaled).
+
+kernel void ink2_router_proj(
+    device const float *x [[buffer(0)]],
+    device const float *gate_w [[buffer(1)]],     // [N_EXPERT, N_EMBD] rows
+    device const float *bias [[buffer(2)]],
+    device float *sig [[buffer(3)]],              // [N_EXPERT]
+    uint e [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[8];
+    device const float *grow = gate_w + (size_t)e * N_EMBD;
+    float acc = 0.0f;
+    for (uint i = tid; i < N_EMBD; i += 256) acc += grow[i] * x[i];
+    acc = simd_sum(acc);
+    if (lane == 0) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint i = 0; i < 8; ++i) total += partial[i];
+        sig[e] = 1.0f / (1.0f + exp(-total));
+    }
+}
+
+kernel void ink2_router_sel(
+    device const float *sig [[buffer(0)]],        // [N_EXPERT]
+    device const float *bias [[buffer(1)]],
+    device int32_t *ids [[buffer(2)]],
+    device float *wts [[buffer(3)]],
+    constant float &w_scale [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float sel[N_EXPERT];
+    sel[tid] = sig[tid] + bias[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (uint k = 0; k < N_TOPK; ++k) {
+            float best = -INFINITY;
+            int bi = -1;
+            for (uint e = 0; e < N_EXPERT; ++e) {
+                if (sel[e] > best) {
+                    best = sel[e];
+                    bi = (int)e;
+                }
+            }
+            ids[k] = bi;
+            wts[k] = sig[bi];
+            sum += sig[bi];
+            sel[bi] = -INFINITY;
+        }
+        const float norm_eps = 1e-20f;
+        float inv = 1.0f / (sum + norm_eps);
+        for (uint k = 0; k < N_TOPK; ++k) wts[k] *= inv * w_scale;
+    }
+}
+
 // ===========================================================================
 // Router: sigmoid gating, top-8 on (sigmoid + bias), weights normalized then
 // scaled by expert_weights_scale.  grid: (1,) x 128

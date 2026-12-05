@@ -268,12 +268,13 @@ fn layer_step(
                 &sc.wts_moe,
                 (t * 8 * 4) as u64,
                 m.cfg.expert_weights_scale,
+                &sc.router_sig,
             );
             }
         } else {
             metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.ffn_normed, 0, N_EMBD, m.cfg.rms_eps);
             if !m.ablate_proj {
-                metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale);
+                metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale, &sc.router_sig);
             }
             if m.ablate_moe {
                 metal.encode_zero(enc, &sc.ffn_out, N_EMBD);

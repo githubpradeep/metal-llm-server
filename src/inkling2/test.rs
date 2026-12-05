@@ -661,7 +661,7 @@ pub fn check_elementwise(m: &mut Inkling2GpuModel) -> bool {
         write_f32(&sc.ffn_normed, &x);
         let gate = f32_tensor_f32(&m.gguf, "blk.6.ffn_gate_inp.weight");
         let bias = read_f32(&layer.exp_probs_b, 128);
-        run(&metal, &|enc| metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale));
+        run(&metal, &|enc| metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale, &sc.router_sig));
         let sig: Vec<f32> = (0..128).map(|e| {
             let l: f32 = (0..N_EMBD).map(|i| gate[e * N_EMBD + i] * x[i]).sum();
             1.0 / (1.0 + (-l).exp())

@@ -152,7 +152,7 @@ pub fn run(m: &mut Inkling2GpuModel) {
         let ms = time(&metal, 20, |enc| {
             metal.encode_router(
                 enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b,
-                &sc.router_ids, 0, &sc.router_wts, 0, cfg.expert_weights_scale,
+                &sc.router_ids, 0, &sc.router_wts, 0, cfg.expert_weights_scale, &sc.router_sig,
             )
         });
         rows.push(Row { name: "router top-8".to_string(), per_token: n_layers, ms, bytes: 0.0 });

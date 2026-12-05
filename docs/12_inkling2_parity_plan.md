@@ -17,11 +17,14 @@ paired numbers against llama-cli, same prompts, same machine:
 |---|---:|---:|---:|
 | prefill, 160 tokens | 13.9 tok/s | 104.8 | 7.5x behind |
 | prefill, 376 tokens | 14.0 tok/s | 113.3 | 8.1x behind |
-| decode after those prompts | 14.6 / 13.3 tok/s | 16.2 / 15.9 | **1.11-1.20x behind** |
+| decode after those prompts | 15.5 / 13.9 tok/s | 17.1 / 16.9 | **1.10-1.21x behind** |
+| decode, short context (`--inkling2-bench`) | 16.7 tok/s | 17.01 (llama-bench tg32) | **parity** |
 
 Decode was 1.6x behind at the start of the session; making the loop control
-gates and the block mix parallel (they were one-threadgroup, few-lane
-reductions) took the token from 94.4 to 63.5 ms. Details and the rejected
+gates, the block mix and the router parallel (all were one-threadgroup,
+few-lane reductions) took the token from 94.4 to 60.0 ms. The remaining decode
+gap grows with context and is the attention kernel (0.39 ms x 48 calls at 512
+positions). Details and the rejected
 hypotheses are in `AGENTS.md` E32/E33.
 
 What that measurement changed in this plan:

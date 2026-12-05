@@ -42,6 +42,8 @@ pub struct InkMetal {
     pub ctrl_scale: ComputePipelineState,
     pub ctrl_down_par: ComputePipelineState,
     pub ctrl_up_par: ComputePipelineState,
+    pub router_proj: ComputePipelineState,
+    pub router_sel: ComputePipelineState,
     pub mv8_iq3_xxs: ComputePipelineState,
     pub mv8_iq4_xs: ComputePipelineState,
     pub gu16_iq1_s: ComputePipelineState,
@@ -177,6 +179,8 @@ impl InkMetal {
         let p_ctrl_scale = get("ink2_ctrl_scale");
         let p_ctrl_down_par = get("ink2_ctrl_down_par");
         let p_ctrl_up_par = get("ink2_ctrl_up_par");
+        let p_router_proj = get("ink2_router_proj");
+        let p_router_sel = get("ink2_router_sel");
         let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
         let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
         let p_gu_iq1_s_r8 = get("ink2_gu16_iq1_s");
@@ -264,6 +268,8 @@ impl InkMetal {
             ctrl_scale: p_ctrl_scale,
             ctrl_down_par: p_ctrl_down_par,
             ctrl_up_par: p_ctrl_up_par,
+            router_proj: p_router_proj,
+            router_sel: p_router_sel,
             mv8_iq3_xxs: p_mv8_iq3xxs,
             mv8_iq4_xs: p_mv8_iq4xs,
             gu16_iq1_s: p_gu_iq1_s_r8,
@@ -878,8 +884,31 @@ impl InkMetal {
         wts: &Buffer,
         wts_off: u64,
         w_scale: f32,
+        sig: &Buffer,
     ) {
-                enc.set_compute_pipeline_state(&self.router_topk);
+        if self.use_par_small.load(std::sync::atomic::Ordering::Relaxed) {
+            enc.set_compute_pipeline_state(&self.router_proj);
+            enc.set_buffer(0, Some(x), x_off);
+            enc.set_buffer(1, Some(gate_w), 0);
+            enc.set_buffer(2, Some(bias), 0);
+            enc.set_buffer(3, Some(sig), 0);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 128, height: 1, depth: 1 },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            enc.set_compute_pipeline_state(&self.router_sel);
+            enc.set_buffer(0, Some(sig), 0);
+            enc.set_buffer(1, Some(bias), 0);
+            enc.set_buffer(2, Some(ids), ids_off);
+            enc.set_buffer(3, Some(wts), wts_off);
+            enc.set_bytes(4, 4, &w_scale as *const f32 as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: 128, height: 1, depth: 1 },
+            );
+            return;
+        }
+        enc.set_compute_pipeline_state(&self.router_topk);
         enc.set_buffer(0, Some(x), x_off);
         enc.set_buffer(1, Some(gate_w), 0);
         enc.set_buffer(2, Some(bias), 0);

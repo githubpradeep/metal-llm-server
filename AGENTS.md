@@ -782,12 +782,36 @@ green.
   the quantised matvec is not limited by unpack structure or warp count at these
   shapes. Default off, kernel kept.
 
+### E34. Parallel router: decode parity (kept)
+
+`ink2_router_topk` had the same shape as the control gate: one lane per expert
+reducing 2304 values serially in a single threadgroup, 0.097 ms per call.
+Split into `ink2_router_proj` (128 threadgroups x 256 threads -> `sig[128]`) and
+`ink2_router_sel` (the original 128-lane selection over `sig[]`, kept
+byte-identical: strictly-greater max scan, lowest index wins ties, unbiased
+sigmoid weights normalised then scaled).
+
+Interleaved pairs over all three (mix + control + router, `INK2_PAR_SMALL=0` vs
+default): 94.8/94.4/91.1 -> 60.3/59.2/60.0 ms/token. **Decode 16.7 tok/s** vs
+llama-bench tg32 **17.01**, i.e. parity at short context.
+
+Paired `tools/ink2_bench.py` against llama-cli, same prompts:
+pp 11.0/15.5 vs 102.1/129.1 (8.3-9.3x behind), tg **15.5/13.9 vs 17.1/16.9**
+(1.10x / 1.21x behind). The decode gap now *grows with context*, which is the
+attention kernel (0.39 ms/call at 512 positions x 48 calls = 19 ms).
+
+Correctness after the router change: `[A4]` router ids green, `[C1]` chunked vs
+per-token **0.000e0**, 30/30 greedy tokens, all checks green.
+
 ### Next, in measured order
 
-1. **Router** (0.097 ms x 48 = 4.7 ms, 12 GB/s, one threadgroup): same pattern
-   as control - 128 threadgroups for the projections plus the existing serial
-   top-8 selection. Should recover ~4 ms/token, i.e. decode parity.
-2. **Prefill is still 7.5-8x behind** and is not a GEMM problem: it issues the
+1. **Attention** (0.39 ms at 512 positions, 48 calls/token = 19 ms; it is what
+   makes decode 1.2x behind at 400 tokens context): the decode kernel runs one
+   32-thread threadgroup per query head walking positions serially. Split the
+   KV range across threadgroups (the `mwg`/`vec` reference shapes in E13-E14)
+   only where the measured position count justifies it; at <=128 positions a
+   single pass wins.
+2. **Prefill is still 8-9x behind** and is not a GEMM problem: it issues the
    per-token dispatch sequence (mix/control/conv/clip/router/attn) once per
    prompt token, so it costs what decode costs per token. The batched chunk
    graph in `docs/12` (one dispatch per stage per chunk, repeated passes
