@@ -141,7 +141,7 @@ pub struct InkScratch {
     pub ctrl_ginv: Buffer,      // f32[1] parallel control scale
     pub ctrl_h: Buffer,         // f32[64] parallel control rank activations
     pub router_sig: Buffer,     // f32[128] parallel router sigmoid scores
-    pub attn_sm: Buffer,        // f32[24][8][2+128] split-attention partials
+    pub attn_sm: Buffer,        // f32[24][8][4+128] split-attention partials
     pub h: Buffer,              // [8][1152]
     pub per_expert: Buffer,     // [8][2304]
     pub ffn_out: Buffer,        // 2304
@@ -214,7 +214,7 @@ impl InkScratch {
             ctrl_ginv: f(1),
             ctrl_h: f(64),
             router_sig: f(128),
-            attn_sm: f(24 * 8 * 130),
+            attn_sm: f(24 * 8 * 132),
             h: f(8 * 1152),
             per_expert: f(8 * 2304),
             ffn_out: f(2304),
@@ -262,6 +262,11 @@ pub struct Inkling2GpuModel {
     pub moe_gemm: bool,
     /// Batch the dense attention prep (mix/norm/qkv projections) over a chunk.
     pub batch_dense: bool,
+    pub(super) prefill: Option<super::prefill::Scratch>,
+    // Used by the prefill crosscheck: [cache slot][position][top-k].
+    pub(super) route_trace: Option<(Buffer, usize)>,
+    /// KV cache element width in bytes (4 = FP32, 2 = FP16).
+    pub kv_element_bytes: usize,
 }
 
 impl Inkling2GpuModel {
@@ -414,11 +419,14 @@ impl Inkling2GpuModel {
         }
 
         // Per-slot KV + conv state.
+        // The batched kernels store and read FP32 rows; the decode-only build
+        // keeps the FP16 cache it was validated with.
+        let kv_element_bytes = if metal.prefill.is_some() { 4 } else { 2 };
         let mut kv = Vec::with_capacity(cfg.n_slots);
         let mut conv_state = Vec::with_capacity(cfg.n_slots);
         for slot in 0..cfg.n_slots {
             let cap = cfg.slot_kv_capacity(slot, ctx_len) as u32;
-            let kv_bytes = (cap as usize * cfg.n_embd_k_gqa * 2) as u64;
+            let kv_bytes = (cap as usize * cfg.n_embd_k_gqa * kv_element_bytes) as u64;
             kv.push(InkSlotKv {
                 k: metal
                     .device
@@ -451,7 +459,10 @@ impl Inkling2GpuModel {
         let ablate_router = ablate.contains("router");
         let moe_gemm = std::env::var("INK2_MOE_GEMM").map(|v| v == "1").unwrap_or(false);
         let batch_dense = std::env::var("INK2_BATCH_DENSE").map(|v| v == "1").unwrap_or(false);
-        let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, super::forward::CHUNK);
+        let prefill = metal.prefill.as_ref().map(|_| super::prefill::Scratch::new(&metal));
+        let default_chunk = if prefill.is_some() { super::forward::CHUNK } else { 8 };
+        let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default_chunk).clamp(1, super::forward::CHUNK);
 
         Ok(Self {
             gguf,
@@ -482,6 +493,9 @@ impl Inkling2GpuModel {
             chunk,
             moe_gemm,
             batch_dense,
+            prefill,
+            route_trace: None,
+            kv_element_bytes,
         })
     }
 
@@ -489,8 +503,8 @@ impl Inkling2GpuModel {
         for slot in 0..self.cfg.n_slots {
             let kv = &self.kv[slot];
             unsafe {
-                std::ptr::write_bytes(kv.k.contents() as *mut u8, 0, (kv.cap as usize) * self.cfg.n_embd_k_gqa * 2);
-                std::ptr::write_bytes(kv.v.contents() as *mut u8, 0, (kv.cap as usize) * self.cfg.n_embd_k_gqa * 2);
+                std::ptr::write_bytes(kv.k.contents() as *mut u8, 0, kv.k.length() as usize);
+                std::ptr::write_bytes(kv.v.contents() as *mut u8, 0, kv.v.length() as usize);
                 let cs = &self.conv_state[slot];
                 std::ptr::write_bytes(cs.contents() as *mut u8, 0, cs.length() as usize);
             }
@@ -566,4 +580,3 @@ fn linear_output(
         in_dim,
     })
 }
-

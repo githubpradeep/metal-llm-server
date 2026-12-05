@@ -20,6 +20,7 @@ pub struct GpuW {
 }
 
 pub struct InkMetal {
+    pub(super) prefill: Option<super::prefill::Pipelines>,
     pub device: Device,
     pub queue: CommandQueue,
     pub embed_iq4xs: ComputePipelineState,
@@ -133,9 +134,10 @@ impl InkMetal {
         let device = Device::system_default().expect("No Metal GPU");
         let queue = device.new_command_queue();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
-        let src = std::fs::read_to_string(root.join("inkling2.metal")).unwrap_or_else(|e| {
+        let mut src = std::fs::read_to_string(root.join("inkling2.metal")).unwrap_or_else(|e| {
             panic!("Failed to read inkling2.metal: {}", e);
         });
+        src.push_str(include_str!("../shaders/inkling2_prefill.metal"));
         let options = CompileOptions::new();
         // exact exp/tanh/division: the model was validated against llama.cpp's
         // precise kernels, and a fast-math approximation would blur parity.
@@ -252,6 +254,8 @@ impl InkMetal {
         let p_zero = get("ink2_zero");
         let p_sig_mul = get("ink2_sigmoid_mul");
         Arc::new(Self {
+            prefill: (std::env::var("INK2_BATCH_PREFILL").as_deref() == Ok("1"))
+                .then(|| super::prefill::Pipelines::new(get)),
             device,
             queue,
             embed_iq4xs: p_embed,
@@ -540,12 +544,24 @@ impl InkMetal {
         out: &Buffer,
         out_off: u64,
     ) {
-                enc.set_compute_pipeline_state(&self.embed_iq4xs);
-        enc.set_bytes(0, 4, &token as *const u32 as *const _);
+        self.encode_embed_rows(enc, &[token], embd, tok_norm, out, out_off);
+    }
+
+    pub(super) fn encode_embed_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        tokens: &[u32],
+        embd: &GpuW,
+        tok_norm: &Buffer,
+        out: &Buffer,
+        out_off: u64,
+    ) {
+        enc.set_compute_pipeline_state(&self.embed_iq4xs);
+        enc.set_bytes(0, std::mem::size_of_val(tokens) as u64, tokens.as_ptr().cast());
         enc.set_buffer(1, Some(&embd.buf), 0);
         enc.set_buffer(2, Some(tok_norm), 0);
         enc.set_buffer(3, Some(out), out_off);
-        let tg = MTLSize { width: 1, height: 1, depth: 1 };
+        let tg = MTLSize { width: tokens.len() as u64, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
     }
@@ -762,8 +778,14 @@ impl InkMetal {
         cap: u32,
         window: u32,
         nwg: u32,
+        fp32_cache: bool,
     ) {
-        enc.set_compute_pipeline_state(&self.attn_split);
+        let pipeline = if fp32_cache {
+            &self.prefill.as_ref().unwrap().attention_split
+        } else {
+            &self.attn_split
+        };
+        enc.set_compute_pipeline_state(pipeline);
         enc.set_buffer(0, Some(q), q_off);
         enc.set_buffer(1, Some(k_cache), 0);
         enc.set_buffer(2, Some(v_cache), 0);

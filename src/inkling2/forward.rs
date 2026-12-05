@@ -207,19 +207,22 @@ fn layer_step(
 
     // ---- KV store + rel-bias table + attention
     if !m.ablate_attn {
-        let use_ring = kv.window != 0;
-        metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, use_ring);
         metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, sinks_buf, sinks_off, &sc.table);
-        // Split the KV range across workgroups once there is enough of it:
-        // below ~128 positions the merge costs more than the parallelism buys.
-        let nwg = m.metal.attn_nwg.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        // Small ranges cost less in one pass; split longer ranges by KV position.
+        let nwg = metal.attn_nwg.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let n_pos = if kv.window != 0 { (pos + 1).min(kv.window) } else { pos + 1 };
-        let use_split = nwg > 1 && n_pos > 128;
-        if use_split {
-            metal.encode_attn_split(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out,
-                &sc.attn_sm, pos, kv.cap, kv.window, nwg.min(n_pos / 32).max(1).min(nwg));
+        let groups = if n_pos > 128 { nwg.min(n_pos / 32).max(1) } else { 1 };
+        if m.prefill.is_some() {
+            super::prefill::attend_token(enc, m, slot, pos, groups);
         } else {
-            metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, kv.window);
+            metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, kv.window != 0);
+            if groups > 1 {
+                metal.encode_attn_split(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out,
+                    &sc.attn_sm, pos, kv.cap, kv.window, groups, false);
+            } else {
+                metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out,
+                    pos, kv.cap, kv.window);
+            }
         }
     }
 
@@ -285,6 +288,10 @@ fn layer_step(
             metal.encode_rms_norm(enc, &sc.ffn_in, 0, &layer.ffn_norm, &sc.ffn_normed, 0, N_EMBD, m.cfg.rms_eps);
             if !m.ablate_proj {
                 metal.encode_router(enc, &sc.ffn_normed, 0, &layer.ffn_gate_inp, &layer.exp_probs_b, &sc.router_ids, 0, &sc.router_wts, 0, m.cfg.expert_weights_scale, &sc.router_sig);
+            }
+            if let Some((trace, stride)) = &m.route_trace {
+                let offset = (slot * stride + pos as usize) as u64 * 32;
+                metal.encode_copy(enc, &sc.router_ids, 0, trace, offset, 8);
             }
             if m.ablate_moe {
                 metal.encode_zero(enc, &sc.ffn_out, N_EMBD);
@@ -430,91 +437,69 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     let enc = metal.new_encoder(cb);
 
     // embedding + token norm for every chunk token
-    for (t, &tok) in tokens.iter().enumerate() {
-        metal.encode_embed(enc, tok, &m.token_embd, &m.tok_norm, &m.scratch.cur_chunk, cur_off(t));
-        m.n_blocks_chunk[t] = 0;
-    }
+    metal.encode_embed_rows(enc, tokens, &m.token_embd, &m.tok_norm, &m.scratch.cur_chunk, 0);
+    m.n_blocks_chunk[..n].fill(0);
 
-    // prelude, one layer at a time across the chunk
-    // INK2_BATCH_DENSE=2 batches SWA layers only (isolates the 3-norm path)
+    let full_batch = n > 1 && m.prefill.is_some() && [
+        m.ablate_attn, m.ablate_moe, m.ablate_proj, m.ablate_ffn, m.ablate_ctrl,
+        m.ablate_conv, m.ablate_mix, m.ablate_router,
+    ].into_iter().all(|ablate| !ablate);
     let batch_swa_only = std::env::var("INK2_BATCH_DENSE").as_deref() == Ok("2");
     let batch_dense = m.batch_dense && n > 1;
-    for slot in 0..m.cfg.loop_start {
-        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[slot]);
+    let grouped = m.moe_gemm && n > 1;
+    let visit = |m: &mut Inkling2GpuModel, slot, ip, pass| {
+        if full_batch {
+            super::prefill::layer(enc, m, slot, ip, pass, pos0, n);
+            return;
+        }
+        let prep = pass == 0 && batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[slot]);
         if prep {
-            layer_attn_prep_chunk(enc, m, slot, slot, 0, n);
+            layer_attn_prep_chunk(enc, m, slot, ip, pass, n);
         }
         for t in 0..n {
-            layer_step(enc, m, slot, slot, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
+            if pass != 0 {
+                encode_messages(enc, m, ip, t);
+            }
+            layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, grouped, prep);
         }
-        if m.moe_gemm && n > 1 {
+        if grouped {
             layer_moe_chunk(enc, m, slot, n);
             for t in 0..n {
                 layer_ffn_finish(enc, m, slot, t);
             }
         }
+    };
+
+    for slot in 0..m.cfg.loop_start {
+        visit(m, slot, slot, 0);
     }
-    for t in 0..n {
-        metal.encode_copy(enc, &m.scratch.cur_chunk, cur_off(t), &m.scratch.prelude_chunk, cur_off(t), N_EMBD);
+    let elements = n as u32 * N_EMBD;
+    metal.encode_copy(enc, &m.scratch.cur_chunk, 0, &m.scratch.prelude_chunk, 0, elements);
+    for ip in m.cfg.loop_start..m.cfg.loop_end {
+        visit(m, ip, ip, 0);
     }
 
-    // pass 0 over the core
-    for ip in m.cfg.loop_start..m.cfg.loop_end {
-        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[ip]);
-        if prep {
-            layer_attn_prep_chunk(enc, m, ip, ip, 0, n);
-        }
-        for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
-        }
-        if m.moe_gemm && n > 1 {
-            layer_moe_chunk(enc, m, ip, n);
+    for pass in 1..m.cfg.loop_count {
+        // The previous pass provides a block input and the final residual.
+        if full_batch {
+            super::prefill::save_bank(enc, m, n);
+        } else {
             for t in 0..n {
-                layer_ffn_finish(enc, m, ip, t);
+                metal.encode_copy(enc, &m.scratch.blocks_chunk, blocks_off(t) + 2 * CUR_BYTES,
+                                  &m.scratch.bank_chunk, cur_off(t), N_EMBD);
             }
         }
-    }
-
-    // looped passes 1..loop_count
-    for pass in 1..m.cfg.loop_count {
-        for t in 0..n {
-            // bank = this token's inp12 (blocks[2]); bank_out = its output
-            metal.encode_copy(enc, &m.scratch.blocks_chunk, blocks_off(t) + 2 * CUR_BYTES, &m.scratch.bank_chunk, cur_off(t), N_EMBD);
-            metal.encode_copy(enc, &m.scratch.cur_chunk, cur_off(t), &m.scratch.bank_out_chunk, cur_off(t), N_EMBD);
-            metal.encode_copy(enc, &m.scratch.prelude_chunk, cur_off(t), &m.scratch.cur_chunk, cur_off(t), N_EMBD);
-            m.n_blocks_chunk[t] = 1; // blocks[0] persists across passes
-        }
+        metal.encode_copy(enc, &m.scratch.cur_chunk, 0, &m.scratch.bank_out_chunk, 0, elements);
+        metal.encode_copy(enc, &m.scratch.prelude_chunk, 0, &m.scratch.cur_chunk, 0, elements);
+        m.n_blocks_chunk[..n].fill(1);
         for ip in m.cfg.loop_start..m.cfg.loop_end {
             let slot = m.cfg.n_layer + (pass - 1) * (m.cfg.loop_end - m.cfg.loop_start)
                 + (ip - m.cfg.loop_start);
-            for t in 0..n {
-                encode_messages(enc, m, ip, t);
-                layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, m.moe_gemm && n > 1, false);
-            }
-        if m.moe_gemm && n > 1 {
-            layer_moe_chunk(enc, m, slot, n);
-            for t in 0..n {
-                layer_ffn_finish(enc, m, slot, t);
-            }
-        }
+            visit(m, slot, ip, pass);
         }
     }
-
-    // final block
     for ip in m.cfg.loop_end..m.cfg.n_layer {
-        let prep = batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[ip]);
-        if prep {
-            layer_attn_prep_chunk(enc, m, ip, ip, 0, n);
-        }
-        for t in 0..n {
-            layer_step(enc, m, ip, ip, 0, t, pos0 + t as u32, m.moe_gemm && n > 1, prep);
-        }
-        if m.moe_gemm && n > 1 {
-            layer_moe_chunk(enc, m, ip, n);
-            for t in 0..n {
-                layer_ffn_finish(enc, m, ip, t);
-            }
-        }
+        visit(m, ip, ip, 0);
     }
 
     m.pos += n as u32;

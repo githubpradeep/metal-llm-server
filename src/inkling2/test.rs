@@ -813,6 +813,7 @@ fn prefill_logits(m: &mut Inkling2GpuModel, ids: &[u32], chunk: usize) -> Vec<f3
 
 pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
     println!("[C1] chunked prefill vs per-token prefill");
+    let saved_chunk = m.chunk;
     let msgs = vec![ChatMessage {
         role: "user".to_string(),
         content: REF_PROMPT.to_string(),
@@ -848,7 +849,76 @@ pub fn check_chunk_equivalence(m: &mut Inkling2GpuModel) -> bool {
             if same { "ok" } else { "MISMATCH" }
         );
     }
-    m.chunk = super::forward::CHUNK;
+    m.chunk = saved_chunk;
+    ok
+}
+
+fn check_batched_decode_handoff(m: &mut Inkling2GpuModel) -> bool {
+    if m.prefill.is_none() {
+        return true;
+    }
+    println!("[C2] batched prefill tails and decode handoff");
+    let saved_chunk = m.chunk;
+    let tokens: Vec<_> = m.tok.encode("The quick brown fox jumps over the lazy dog. ".repeat(16), false)
+        .unwrap().get_ids()[..super::forward::CHUNK + 2].to_vec();
+    let slots = [true, false].map(|full| {
+        (0..m.cfg.n_slots).find(|&s| m.cfg.slot_pass[s] > 0 && m.cfg.slot_full_attn[s] == full).unwrap()
+    });
+    let route_stride = tokens.len() + 1;
+    let run = |m: &mut Inkling2GpuModel, chunk| {
+        m.route_trace = Some((m.metal.new_buffer_f32(m.cfg.n_slots * route_stride * 8), route_stride));
+        m.chunk = chunk;
+        m.reset_state();
+        let next = super::forward::prefill_prompt(m, &tokens);
+        let logits = read_f32(&m.scratch.logits, m.cfg.vocab_unpadded);
+        let history = slots.map(|s| {
+            let buf = &m.conv_state[s];
+            read_f32(buf, buf.length() as usize / 4)
+        });
+        // Teacher-force the same input to detect cache/state errors even if
+        // the two prefill paths pick different tokens.
+        super::forward::forward_token(m, tokens[0], true);
+        let (trace, _) = m.route_trace.take().unwrap();
+        let routes = unsafe {
+            std::slice::from_raw_parts(trace.contents() as *const [u32; 8], m.cfg.n_slots * route_stride).to_vec()
+        };
+        (next, logits, history, read_f32(&m.scratch.logits, m.cfg.vocab_unpadded), routes)
+    };
+    let reference = run(m, 1);
+    let batched = run(m, super::forward::CHUNK);
+    let split = run(m, super::forward::CHUNK / 2);
+    m.chunk = saved_chunk;
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter().zip(b).map(|(a, b)| {
+            let diff = (a - b).abs();
+            if diff.is_finite() { diff } else { f32::INFINITY }
+        }).fold(0.0f32, f32::max)
+    };
+    let pp = max_diff(&reference.1, &batched.1);
+    let state = max_diff(&reference.2[0], &batched.2[0])
+        .max(max_diff(&reference.2[1], &batched.2[1]));
+    let decode = max_diff(&reference.3, &batched.3);
+    let split_pp = max_diff(&split.1, &batched.1);
+    let split_decode = max_diff(&split.3, &batched.3);
+    let same_batch = split.0 == batched.0 && split_pp < 0.02 && split_decode < 0.02;
+    println!("  64 vs 128 token chunks: prefill {split_pp:.3e}, first decode {split_decode:.3e}: {}",
+             pass(same_batch));
+    let first = (0..route_stride).find_map(|t| {
+        (0..m.cfg.n_slots).find_map(|s| {
+            let row = s * route_stride + t;
+            let mut a = reference.4[row];
+            let mut b = batched.4[row];
+            a.sort_unstable();
+            b.sort_unstable();
+            (a != b).then_some((t, s, a, b))
+        })
+    });
+    if let Some((t, s, a, b)) = first {
+        println!("  first changed expert set: token {t}, slot {s}: {a:?} -> {b:?}");
+    }
+    let ok = same_batch && reference.0 == batched.0 && first.is_none() && pp < 0.02 && state < 0.02 && decode < 0.02;
+    println!("  prefill logits {pp:.3e}, conv state {state:.3e}, first decode logits {decode:.3e}: {}",
+             pass(ok));
     ok
 }
 
@@ -1508,7 +1578,7 @@ pub fn check_split_attention(m: &mut Inkling2GpuModel) -> bool {
             if nwg == 0 {
                 metal.encode_attn(enc, &qb, 0, &kv.k, &kv.v, &tb, &o, pos, cap_w, window);
             } else {
-                metal.encode_attn_split(enc, &qb, 0, &kv.k, &kv.v, &tb, &o, &m.scratch.attn_sm, pos, cap_w, window, nwg);
+                metal.encode_attn_split(enc, &qb, 0, &kv.k, &kv.v, &tb, &o, &m.scratch.attn_sm, pos, cap_w, window, nwg, false);
             }
             enc.end_encoding();
             cb.commit();
@@ -1541,13 +1611,15 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a9 = check_batched_ops(m);
     let a12 = check_parallel_small_ops(m);
     let a14 = check_split_attention(m);
+    let a15 = super::prefill::check_ring(m);
     let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
+    let c2 = check_batched_decode_handoff(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {} parallel {} attn-split {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} prefill-handoff {} logits {} tokenizer {} forward {} parallel {} attn-split {}",
         pass(a1),
         pass(a2),
         pass(a6),
@@ -1556,13 +1628,14 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(a3),
         pass(a4),
         pass(c1),
+        if m.prefill.is_some() { pass(c2) } else { "n/a" },
         pass(c0),
         pass(b),
         pass(c),
         pass(a12),
         pass(a14)
     );
-    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c && a12 && a14
+    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c0 && c1 && c2 && b && c && a12 && a14 && a15
 }
 
 fn pass(ok: bool) -> &'static str {

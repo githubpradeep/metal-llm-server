@@ -2,6 +2,46 @@
 
 ## Current implementation plan (2026-12-05)
 
+**Batched Metal forward is implemented behind `INK2_BATCH_PREFILL=1`.**
+`src/inkling2/prefill.rs` uses the shared 48-visit schedule, FP32 operand tiles,
+one compact route map for both expert projections, batched short convs and
+staged FP32 KV. Attention dispatches all query rows together; it does not yet
+reuse K/V across query rows within a tile. `INK2_CHUNK` defaults to 128 on
+this path, and its FP32 cache carries through to split-KV decode. The cache
+uses twice the bytes of the default FP16 KV cache; model weights are unaffected.
+
+On the M1 Pro, `--inkling2-bench` after the FP32 KV fix measured **19.19 vs
+53.53 tok/s** at 385 actual prompt tokens, and **16.57 vs 16.68 tok/s** on 16
+subsequent decode steps. The earlier text-prompt comparison with llama-cli
+b12858 (before the FP32 KV fix) measured **39.0 vs 133.4 tok/s** for
+`--lens 376` in `tools/ink2_bench.py` (a nominal length).
+
+Both suites pass. With batch prefill enabled, `[A15]` verifies the wrapped
+ring and FP32 split decode, `[C1]` passes, and all 30 llama.cpp reference
+greedy tokens match. In the 130-token `[C2]` fixture, 64- and 128-token chunks
+produce identical logits. Against single-token execution on the same FP32
+cache, the expert sets match and maximum errors are **4.89e-5 prefill logits,
+5.08e-5 conv state, 2.68e-5 first decode logits** (0.02 limit).
+
+Measured with the half-precision cache (before the change), on the same
+fixture: the two implementations disagreed about the router score gap at the
+first divergence by **2.8e-5** (+2.41e-5 in the single-token path, -4.02e-6 in
+the batched path) while the two candidate experts were only 2.4e-5 apart, and
+handoff logits differed by 0.776 (0.542 after one decode step). With the FP32
+cache that same gap differs between implementations by **9e-8**, and the expert
+sets match. So the precision of the cache dominates the residual difference
+between the two paths; that is an observation, not a proven mechanism. The
+paths are still not bitwise equal (2.7e-5 on first decode logits), because the
+batched kernels use different reduction orders by construction.
+
+This is a consistency fix, not evidence that the FP16 cache is wrong: the
+decode-only path has always used FP16 KV and still matches llama.cpp's 30 greedy
+tokens. Comparing two different implementations through a lossy store is what
+was fragile. Cost: FP32 KV doubles cache bytes (~0.3 GB at 2k context here).
+
+The opt-in remains explicit because of the larger cache and the remaining
+throughput gap to llama.cpp.
+
 Target **single-request inference on M1 Pro**, using the same
 `Inkling-2-Mini-UD-IQ2_XXS.gguf` and the existing serial OpenAI endpoint.
 Keep the forward pass on Metal. The sections below “Previous parity plan”
