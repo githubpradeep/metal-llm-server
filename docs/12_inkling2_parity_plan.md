@@ -41,8 +41,10 @@ What that measurement changed in this plan:
   easy 2x and is deferred behind the dispatch/attention work.
 - MMA tiles stay off: they still miss `[A6]` and `[C1]` (see below).
 
-Next in measured order: the router (4.7 ms/token, one threadgroup, same fix as
-control) for decode parity, then the batched chunk graph for prefill.
+Decode is now at parity (1.02-1.05x) after the parallel mix/control/router and
+split-KV attention. Prefill is the remaining gap and its budget is measured in
+`AGENTS.md` E36: routed experts ~28 ms/token, the per-token stage tail, and
+dense ~14 ms, against llama.cpp's 7.8 ms/token total.
 
 ### Reference numbers to beat (llama-bench, unmodified binary)
 

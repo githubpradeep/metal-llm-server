@@ -832,6 +832,43 @@ same kernel serves the prompt). Paired `tools/ink2_bench.py` afterwards:
 at both 160- and 376-token prompts, and prefill 14.9/15.6 vs 105.3/129.6
 (7.1-8.3x behind).
 
+### E36. What prefill actually needs (measured, not landed)
+
+Re-ran the existing batching switches now that mix/control/router/attention are
+fast. 376-token prompt, ms per prompt token, best of two:
+
+| config | pp ms/tok | tok/s |
+|---|---:|---:|
+| default (chunk 8, per-token path) | 54.4-54.9 | 18.4 |
+| chunk 32/64, no batching | 60.1-60.7 | 16.5 |
+| + `INK2_BATCH_DENSE` | 51.6-52.4 | 19.1 |
+| + `INK2_MOE_GEMM` (grouped experts) | 63.5 | 15.7 |
+| + both + `INK2_MMA` (f16 tiles) | 42.6-48.7 | 20.5-23.5 |
+
+So the tiled dense GEMM is worth ~6% (`[C1]` 1.37e-3, 30/30 greedy, exact
+enough), the grouped expert path is still *slower*, and the f16 tiles add only a
+few percent on top. Larger chunks without batching are actively worse (the
+scratch growth evicts weights from the SLC, ~11%).
+
+That leaves prefill at ~52 ms/token against llama.cpp's 7.8 ms/token. The budget
+is now: routed experts ~28 ms (each prompt token re-reads 8 experts; llama.cpp
+reads each expert once per 160-token batch), the per-token stage tail (control,
+conv, clips, kv append, table build, router - one dispatch each per token),
+and dense ~14 ms. Closing it needs, in order:
+
+1. a *correct and faster* batched expert GEMM over the chunk (the pieces exist:
+   GPU bucketing, 16-value dequantisers, `ink2_mu_*`/`ink2_md_*` MMA versions;
+   the MMA ones lose at chunk 64 because 4 tokens/expert does not amortise the
+   bucket dispatch, so the next attempt is register-resident multi-vector dots
+   with the bucket packed once per chunk);
+2. batching the per-token tail into one dispatch per stage per chunk (needs
+   row-batched conv/clip/kv/table kernels and a batched control/router);
+3. only then re-check the f16 tile question. Note the test-design issue: `[C1]`
+   compares chunked vs per-token *bitwise*, which no f16 tile can satisfy, so
+   adopting tiles requires a companion gate that compares chunk sizes with the
+   *same* kernel family plus the existing llama.cpp-logit and 30-token checks.
+   Do not simply widen `[C1]`.
+
 ### Next, in measured order
 
 1. **Prefill, 7-8x behind and now the only large gap.**
