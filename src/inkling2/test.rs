@@ -1454,6 +1454,84 @@ pub fn check_parallel_small_ops(m: &mut Inkling2GpuModel) -> bool {
     ok
 }
 
+
+// ---------------------------------------------------------------------------
+// A14: split-KV decode attention must equal the single-pass kernel.
+//
+// Grouping the KV range changes the order of the online-softmax max/exp
+// accumulation, so agreement is to f32 reassociation. Covers full attention and
+// the sliding-window ring (positions past `cap`, row wrap), and group counts
+// 2/4/8 including a range that does not divide evenly by the group count.
+
+pub fn check_split_attention(m: &mut Inkling2GpuModel) -> bool {
+    println!("[A14] split-KV decode attention vs single pass");
+    let metal = m.metal.clone();
+    let mut ok = true;
+
+    for &(window, cap, pos) in &[
+        (0u32, 0u32, 0u32),      // first token, single position
+        (0, 0, 37),              // short full attention
+        (0, 0, 511),             // full, does not divide by 3 groups
+        (0, 0, 1024),
+        (256, 256, 900),         // SWA ring, wrapped
+    ] {
+        let kv = m.kv[6].clone();
+        let (cap_w, cap_v) = if cap == 0 { (kv.cap, kv.cap) } else { (cap, cap) };
+        // fill the cache rows this query can see with deterministic values
+        let n_rows = if window == 0 { pos as usize + 1 } else { cap_w as usize };
+        let krow: Vec<f32> = lcg_vec(n_rows * 1024, 701);
+        let vrow: Vec<f32> = lcg_vec(n_rows * 1024, 702);
+        for r in 0..n_rows {
+            let kb = metal.new_buffer_f32(1024);
+            let vb = metal.new_buffer_f32(1024);
+            write_f32(&kb, &krow[r * 1024..(r + 1) * 1024]);
+            write_f32(&vb, &vrow[r * 1024..(r + 1) * 1024]);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            metal.encode_kv_append(enc, &kv.k, &kv.v, &kb, &vb, r as u32, cap_w, window != 0);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        }
+        let q = lcg_vec(3072, 703 + pos as u64);
+        let qb = metal.new_buffer_f32(3072);
+        write_f32(&qb, &q);
+        let table = lcg_vec(24 * 1025, 704);
+        let tb = metal.new_buffer_f32(24 * 1025);
+        write_f32(&tb, &table);
+
+        let mut outs = Vec::new();
+        for nwg in [0u32, 2, 3, 4, 8] {
+            let o = metal.new_buffer_f32(3072);
+            let cb = metal.queue.new_command_buffer();
+            let enc = metal.new_encoder(cb);
+            if nwg == 0 {
+                metal.encode_attn(enc, &qb, 0, &kv.k, &kv.v, &tb, &o, pos, cap_w, window);
+            } else {
+                metal.encode_attn_split(enc, &qb, 0, &kv.k, &kv.v, &tb, &o, &m.scratch.attn_sm, pos, cap_w, window, nwg);
+            }
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            outs.push(read_f32(&o, 3072));
+        }
+        let mut worst = 0.0f32;
+        for o in &outs[1..] {
+            for (a, b) in outs[0].iter().zip(o) {
+                worst = worst.max((a - b).abs() / a.abs().max(1e-2));
+            }
+        }
+        ok &= report(
+            &format!("attention window={} pos={}", window, pos),
+            3072 * (outs.len() - 1),
+            worst,
+            worst,
+            2e-5,
+        );
+    }
+    ok
+}
+
 pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a1 = check_matvecs(m);
     let a2 = check_experts(m);
@@ -1462,13 +1540,14 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a6 = check_mul_mm(m);
     let a9 = check_batched_ops(m);
     let a12 = check_parallel_small_ops(m);
+    let a14 = check_split_attention(m);
     let a5 = check_grouped_experts(m);
     let c1 = check_chunk_equivalence(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {} parallel {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} logits {} tokenizer {} forward {} parallel {} attn-split {}",
         pass(a1),
         pass(a2),
         pass(a6),
@@ -1480,9 +1559,10 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(c0),
         pass(b),
         pass(c),
-        pass(a12)
+        pass(a12),
+        pass(a14)
     );
-    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c && a12
+    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c1 && b && c && a12 && a14
 }
 
 fn pass(ok: bool) -> &'static str {

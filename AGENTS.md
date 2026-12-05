@@ -803,15 +803,39 @@ attention kernel (0.39 ms/call at 512 positions x 48 calls = 19 ms).
 Correctness after the router change: `[A4]` router ids green, `[C1]` chunked vs
 per-token **0.000e0**, 30/30 greedy tokens, all checks green.
 
+### E35. Split-KV decode attention: decode parity at long context (kept)
+
+The single-pass kernel launches one 32-thread threadgroup per query head, so at
+512 positions only 24 threadgroups run on a 16-core GPU and each walks the KV
+range serially (measured 0.39 ms/call, 48 calls/token). `ink2_attn_split`
+partitions the range into `INK2_ATTN_NWG` groups per head with private online
+softmax, and `ink2_attn_merge` combines them (exp(m_g - m) weighting, then the
+unchanged zero-value sink column). Below ~128 positions the single pass is kept:
+the merge would cost more than the parallelism buys.
+
+`[A14]` checks every group count against the serial kernel: full attention at
+positions 0/37/511/1024 and the wrapped SWA ring at 900, all within 6.6e-6
+(reassociation of the max/exp order only).
+
+At a 376-token context, two runs each:
+
+| INK2_ATTN_NWG | pp ms/tok | tg ms/tok | tg tok/s |
+|---:|---:|---:|---:|
+| 0 (single pass) | 58.51 | 69.76 | 14.33 |
+| 2 | 54.90 | 64.77 | 15.44 |
+| **4** | **53.46** | **60.47** | **16.54** |
+| 8 | 53.96 | 60.39 | 16.56 |
+
+4 is the default (ties 8 on decode, better on prefill; prefill gains because the
+same kernel serves the prompt). Paired `tools/ink2_bench.py` afterwards:
+**decode 16.2/15.8 vs llama-cli 16.5/16.6 tok/s (1.02x / 1.05x)**, i.e. parity
+at both 160- and 376-token prompts, and prefill 14.9/15.6 vs 105.3/129.6
+(7.1-8.3x behind).
+
 ### Next, in measured order
 
-1. **Attention** (0.39 ms at 512 positions, 48 calls/token = 19 ms; it is what
-   makes decode 1.2x behind at 400 tokens context): the decode kernel runs one
-   32-thread threadgroup per query head walking positions serially. Split the
-   KV range across threadgroups (the `mwg`/`vec` reference shapes in E13-E14)
-   only where the measured position count justifies it; at <=128 positions a
-   single pass wins.
-2. **Prefill is still 8-9x behind** and is not a GEMM problem: it issues the
+1. **Prefill, 7-8x behind and now the only large gap.**
+   It is not a GEMM problem: it issues the
    per-token dispatch sequence (mix/control/conv/clip/router/attn) once per
    prompt token, so it costs what decode costs per token. The batched chunk
    graph in `docs/12` (one dispatch per stage per chunk, repeated passes

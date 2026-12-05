@@ -141,6 +141,7 @@ pub struct InkScratch {
     pub ctrl_ginv: Buffer,      // f32[1] parallel control scale
     pub ctrl_h: Buffer,         // f32[64] parallel control rank activations
     pub router_sig: Buffer,     // f32[128] parallel router sigmoid scores
+    pub attn_sm: Buffer,        // f32[24][8][2+128] split-attention partials
     pub h: Buffer,              // [8][1152]
     pub per_expert: Buffer,     // [8][2304]
     pub ffn_out: Buffer,        // 2304
@@ -213,6 +214,7 @@ impl InkScratch {
             ctrl_ginv: f(1),
             ctrl_h: f(64),
             router_sig: f(128),
+            attn_sm: f(24 * 8 * 130),
             h: f(8 * 1152),
             per_expert: f(8 * 2304),
             ffn_out: f(2304),

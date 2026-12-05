@@ -2167,6 +2167,108 @@ kernel void ink2_kv_append_f16(
     vr[0] = (half)v[h * HEAD_DIM + tid];
 }
 
+
+// ===========================================================================
+// Split-KV decode attention.
+//
+// `ink2_attn_decode` launches one 32-thread threadgroup per query head, so at
+// n_pos = 512 there are only 24 threadgroups on a 16-core GPU and each one
+// walks the whole KV range serially. Measured 0.39 ms/call at 512 positions,
+// 48 calls per token, i.e. the part of the decode token that grows with
+// context (and the reason decode is 1.2x behind llama.cpp at a 400-token
+// prompt while it ties at short context).
+//
+// Here each head is split across `nwg` groups that each do a private online
+// softmax over a contiguous slice of positions and write (m, l, acc[128]) to
+// scratch; a second dispatch merges the groups with the standard
+//   w_g = exp(m_g - m), l = sum w_g l_g, acc = sum w_g acc_g
+// and then applies the zero-value attention sink exactly as the single-pass
+// kernel does. Grouping changes the order of the exp/max accumulation, so this
+// is equal to the serial kernel up to f32 reassociation, not bit-identical
+// ([A14] checks that, [C1] stays exact because both sides use the same path).
+//
+// scratch layout: [(h * nwg + g) * (2 + 128)] with m, l, then acc.
+
+kernel void ink2_attn_split(
+    device const float *q [[buffer(0)]],
+    device const half *k_cache [[buffer(1)]],
+    device const half *v_cache [[buffer(2)]],
+    device const float *table [[buffer(3)]],
+    device float *scratch [[buffer(4)]],
+    constant uint &q_pos [[buffer(5)]],
+    constant uint &cap [[buffer(6)]],
+    constant uint &window [[buffer(7)]],
+    constant uint &nwg [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x, g = tg.y;
+    const uint kvh = h / (N_HEAD / N_HEAD_KV);
+    device const float *qh = q + h * HEAD_DIM;
+    float4 qf = *(device const float4 *)(qh + tid * 4);
+    const uint start = window ? (q_pos + 1 > window ? q_pos + 1 - window : 0) : 0;
+    const uint n_pos = q_pos + 1 - start;
+    const uint per = (n_pos + nwg - 1) / nwg;
+    const uint p0 = start + g * per;
+    const uint p1 = min(start + (g + 1) * per, q_pos + 1);
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc = 0.0f;
+    for (uint p = p0; p < p1; ++p) {
+        uint row = window ? (p % cap) : p;
+        device const half *kh = k_cache + (size_t)row * KV_DIM + kvh * HEAD_DIM;
+        float4 kf = float4((float)kh[tid * 4 + 0], (float)kh[tid * 4 + 1],
+                           (float)kh[tid * 4 + 2], (float)kh[tid * 4 + 3]);
+        float s = simd_sum(dot(qf, kf)) * kAttnScale;
+        uint d = min(q_pos - p, (uint)EXTENT);
+        s += table[(size_t)h * (EXTENT + 1) + d];
+        float m_new = max(m, s);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        float pw = exp(s - m_new);
+        l = l * alpha + pw;
+        device const half *vh = v_cache + (size_t)row * KV_DIM + kvh * HEAD_DIM;
+        float4 vf = float4((float)vh[tid * 4 + 0], (float)vh[tid * 4 + 1],
+                           (float)vh[tid * 4 + 2], (float)vh[tid * 4 + 3]);
+        acc = acc * alpha + pw * vf;
+        m = m_new;
+    }
+
+    device float *dst = scratch + (size_t)(h * nwg + g) * (2 + HEAD_DIM);
+    if (tid == 0) { dst[0] = m; dst[1] = l; }
+    *(device float4 *)(dst + 2 + tid * 4) = acc;
+}
+
+kernel void ink2_attn_merge(
+    device const float *scratch [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant uint &nwg [[buffer(2)]],
+    constant uint &q_pos [[buffer(3)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    float m = -INFINITY;
+    for (uint g = 0; g < nwg; ++g) {
+        m = max(m, scratch[(size_t)(h * nwg + g) * (2 + HEAD_DIM) + 0]);
+    }
+    float4 acc = 0.0f;
+    float l = 0.0f;
+    for (uint g = 0; g < nwg; ++g) {
+        device const float *src = scratch + (size_t)(h * nwg + g) * (2 + HEAD_DIM);
+        float mg = src[0];
+        float w = (mg == -INFINITY) ? 0.0f : exp(mg - m);
+        l += w * src[1];
+        acc += w * *(device const float4 *)(src + 2 + tid * 4);
+    }
+    // attention sink: one extra softmax column with logit 0 and value 0
+    float m2 = max(m, 0.0f);
+    float alpha = (m == -INFINITY) ? 0.0f : exp(m - m2);
+    l = l * alpha + exp(0.0f - m2);
+    acc = acc * alpha;
+    *(device float4 *)(out + h * HEAD_DIM + tid * 4) = acc / l;
+    (void)q_pos;
+}
+
 // ===========================================================================
 // Rel-bias table: table[h][d] = sum_f rel_bias[d*16+f] * r[h*16+f] - sinks[h].
 // The graph pads rel_bias with a zero row at d == EXTENT and then subtracts

@@ -210,7 +210,17 @@ fn layer_step(
         let use_ring = kv.window != 0;
         metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, use_ring);
         metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, sinks_buf, sinks_off, &sc.table);
-        metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, kv.window);
+        // Split the KV range across workgroups once there is enough of it:
+        // below ~128 positions the merge costs more than the parallelism buys.
+        let nwg = m.metal.attn_nwg.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let n_pos = if kv.window != 0 { (pos + 1).min(kv.window) } else { pos + 1 };
+        let use_split = nwg > 1 && n_pos > 128;
+        if use_split {
+            metal.encode_attn_split(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out,
+                &sc.attn_sm, pos, kv.cap, kv.window, nwg.min(n_pos / 32).max(1).min(nwg));
+        } else {
+            metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, kv.window);
+        }
     }
 
     // ---- output gate, wo projection, attention post conv

@@ -44,6 +44,8 @@ pub struct InkMetal {
     pub ctrl_up_par: ComputePipelineState,
     pub router_proj: ComputePipelineState,
     pub router_sel: ComputePipelineState,
+    pub attn_split: ComputePipelineState,
+    pub attn_merge: ComputePipelineState,
     pub mv8_iq3_xxs: ComputePipelineState,
     pub mv8_iq4_xs: ComputePipelineState,
     pub gu16_iq1_s: ComputePipelineState,
@@ -120,6 +122,8 @@ pub struct InkMetal {
     pub use_vec_mv: AtomicBool,
     /// Parallel mix/control small ops (INK2_PAR_SMALL, default on).
     pub use_par_small: AtomicBool,
+    /// Position groups per head for decode attention (INK2_ATTN_NWG, 0/1 = off).
+    pub attn_nwg: AtomicUsize,
     /// Rows per warp for the vectorised Q6_K matvec (INK2_MV_RPP, default 2).
     pub mv_rpp: AtomicUsize,
 }
@@ -181,6 +185,8 @@ impl InkMetal {
         let p_ctrl_up_par = get("ink2_ctrl_up_par");
         let p_router_proj = get("ink2_router_proj");
         let p_router_sel = get("ink2_router_sel");
+        let p_attn_split = get("ink2_attn_split");
+        let p_attn_merge = get("ink2_attn_merge");
         let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
         let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
         let p_gu_iq1_s_r8 = get("ink2_gu16_iq1_s");
@@ -270,6 +276,8 @@ impl InkMetal {
             ctrl_up_par: p_ctrl_up_par,
             router_proj: p_router_proj,
             router_sel: p_router_sel,
+            attn_split: p_attn_split,
+            attn_merge: p_attn_merge,
             mv8_iq3_xxs: p_mv8_iq3xxs,
             mv8_iq4_xs: p_mv8_iq4xs,
             gu16_iq1_s: p_gu_iq1_s_r8,
@@ -341,6 +349,11 @@ impl InkMetal {
             // Measured neutral on Q6_K (AGENTS.md E33): keep the kernel, default off.
             use_vec_mv: AtomicBool::new(std::env::var("INK2_MV_VEC").map(|v| v == "1").unwrap_or(false)),
             use_par_small: AtomicBool::new(std::env::var("INK2_PAR_SMALL").map(|v| v != "0").unwrap_or(true)),
+            attn_nwg: AtomicUsize::new(
+                // 4 groups per head measured best at ~400 positions (decode +15.6%
+            // over the single pass, and prefill +9%); 1 = single pass.
+            std::env::var("INK2_ATTN_NWG").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).min(8),
+            ),
             mv_rpp: AtomicUsize::new(
                 std::env::var("INK2_MV_RPP").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).clamp(1, 8),
             ),
@@ -730,6 +743,49 @@ impl InkMetal {
         let tg = MTLSize { width: 24, height: 1, depth: 1 };
         let th = MTLSize { width: 256, height: 1, depth: 1 };
         enc.dispatch_thread_groups(tg, th);
+    }
+
+    /// Split-KV decode attention: `nwg` position groups per head, then a merge.
+    /// Falls back to the single-pass kernel for short ranges (see `attn_nwg`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_attn_split(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        q: &Buffer,
+        q_off: u64,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        table: &Buffer,
+        out: &Buffer,
+        scratch: &Buffer,
+        pos: u32,
+        cap: u32,
+        window: u32,
+        nwg: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.attn_split);
+        enc.set_buffer(0, Some(q), q_off);
+        enc.set_buffer(1, Some(k_cache), 0);
+        enc.set_buffer(2, Some(v_cache), 0);
+        enc.set_buffer(3, Some(table), 0);
+        enc.set_buffer(4, Some(scratch), 0);
+        enc.set_bytes(5, 4, &pos as *const u32 as *const _);
+        enc.set_bytes(6, 4, &cap as *const u32 as *const _);
+        enc.set_bytes(7, 4, &window as *const u32 as *const _);
+        enc.set_bytes(8, 4, &nwg as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 24, height: nwg as u64, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        enc.set_compute_pipeline_state(&self.attn_merge);
+        enc.set_buffer(0, Some(scratch), 0);
+        enc.set_buffer(1, Some(out), 0);
+        enc.set_bytes(2, 4, &nwg as *const u32 as *const _);
+        enc.set_bytes(3, 4, &pos as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 24, height: 1, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
