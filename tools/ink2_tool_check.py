@@ -68,6 +68,23 @@ def main():
         raise AssertionError("Unknown tool call ID accepted")
     print("invalid tool result rejected: OK")
 
+    # The tools share the get_ prefix. Skipping vocabulary projections
+    # on fixed header tokens must still score the branch between names.
+    messages[:] = [{"role": "user", "content": "What is the current weather in Paris? Use the weather tool."}]
+    clock = {"type": "function", "function": dict(weather["function"],
+             name="get_time", description="Get local time for a city")}
+    with chat(tools=[clock, weather], tool_choice="required") as response:
+        result = json.load(response)
+    assistant = result["choices"][0]["message"]
+    call, = assistant["tool_calls"]
+    check_call(call)
+    messages.extend([assistant, {"role": "tool", "tool_call_id": call["id"],
+                                 "content": "17 degrees"}])
+    with chat(tools=[clock, weather], max_tokens=12) as response:
+        usage = json.load(response)["usage"]
+    assert usage["prompt_tokens_details"]["cached_tokens"] > result["usage"]["prompt_tokens"]
+    print("required tool selection and replay: OK")
+
 
 if __name__ == "__main__":
     main()

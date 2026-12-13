@@ -141,6 +141,9 @@ struct Job {
 struct Prefix {
     tokens: Vec<u32>,
     next: u32,
+    // Only tokens actually forwarded after the checkpoint are in live KV
+    // and convolution state. The last sampled token may not be there yet.
+    forwarded: Vec<u32>,
     saved: Vec<(metal::Buffer, usize, Vec<u8>)>,
 }
 
@@ -178,6 +181,7 @@ impl Prefix {
         Self {
             tokens,
             next,
+            forwarded: Vec::new(),
             saved,
         }
     }
@@ -212,9 +216,20 @@ fn run_generation(
     }
     let (cached, mut next) = match prefix.take() {
         Some(prev) if prompt.starts_with(&prev.tokens) => {
-            let hit = (prev.tokens.len(), prev.next);
-            prev.restore(m);
-            hit
+            let suffix = &prompt[prev.tokens.len()..];
+            let live = prev.tokens.len() + prev.forwarded.len();
+            // A new turn normally adds at least an end-of-sampling marker.
+            // Require a fresh suffix to compute logits; only the original
+            // prompt's next token is checkpointed. Re-tokenized or edited
+            // answers (e.g. omitted reasoning) must use the checkpoint.
+            if live == m.pos as usize && prompt.len() > live && suffix.starts_with(&prev.forwarded)
+            {
+                (live, 0)
+            } else {
+                let hit = (prev.tokens.len(), prev.next);
+                prev.restore(m);
+                hit
+            }
         }
         _ => {
             m.reset_state();
@@ -227,7 +242,7 @@ fn run_generation(
         }
         next = forward::forward_chunk(m, chunk, m.pos as usize + chunk.len() == prompt.len());
     }
-    *prefix = Some(Prefix::capture(m, prompt, next, max_tokens - 1));
+    let checkpoint = prefix.insert(Prefix::capture(m, prompt, next, max_tokens - 1));
 
     let mut routing = Routing::None;
     let mut headers = policy.headers(&m.tok);
@@ -311,7 +326,12 @@ fn run_generation(
         }
         emitted += 1;
         if emitted < max_tokens {
-            next = forward::forward_token(m, next, true);
+            // The next header token is fixed until allowed names diverge.
+            // Skip the vocabulary projection on those forced steps.
+            let need_logits =
+                headers.is_empty() || headers.iter().any(|h| h[emitted] != headers[0][emitted]);
+            checkpoint.forwarded.push(next);
+            next = forward::forward_token(m, next, need_logits);
         }
     }
     let reason = if calls > 0 {

@@ -2,6 +2,45 @@
 
 ## Default engine (2026-12-13)
 
+### Reusing an in-flight conversation
+
+The checkpoint used to end at the prompt, so every follow-up re-prefilled the
+assistant turn the client sent back. The worker already owns the state after
+those tokens, and a new turn only appends markers plus the user message. A
+request now continues from the live position when the incoming prompt starts
+with the exact tokens forwarded during the previous job; the sampled token at
+the length limit is excluded until it is actually forwarded. Re-tokenized or
+edited answers, a different tool list, and reasoning that the client dropped
+fall back to the checkpoint, which still covers the prompt only.
+
+The capture also records which tokens it forwarded, and the generation loop
+skips the vocabulary projection on tool-header tokens whose next id is fixed
+by `tool_choice` until the candidate names diverge.
+
+Server timings on the M1 Pro (one process, `reasoning_effort: none`):
+
+| Request | Cached tokens | Before | After |
+|---|---:|---:|---:|
+| 160-token answer, then "which is the first number?" | 30 of 201 | 2.59 s | 1.33 s |
+| tool result after a required 31-token call | 110 of 150 | 1.78 s | 1.24 s |
+| same follow-up after an unrelated request (cold) | 0 of 201 | 2.79 s | 2.85 s |
+
+Cached and cold requests returned identical text, and `tools/ink2_serve_check.py`
+now asserts the 189-token hit, the 0-token miss after a reset, and that an
+edited answer reuses only the prompt. `tools/ink2_tool_check.py` covers the
+fixed-header path by declaring `get_time` and `get_weather`, whose token
+prefixes diverge mid-header.
+
+### Kernel micro-optimisations in the same pass
+
+NVFP4 down-projection weights decode through a 512-byte `char2` table keyed by
+the packed byte, and the UE4M3 sub-scale uses an exponent rebase instead of
+`exp2`. IQ1_S grid bytes are reinterpreted as `char` rather than sign-tested.
+Isolated measurement: NVFP4 expert down 193 → 180 µs (-7%), IQ1_S gate/up
+unchanged within noise. End to end the expert down op still measures
+0.124 ms/token, so decode is unchanged at this resolution — the lookup table
+removed arithmetic, not the weight traffic that dominates the kernel.
+
 ### Decode tuning
 
 The split-KV kernel fetches pairs of positions before updating the online

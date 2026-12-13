@@ -1060,6 +1060,20 @@ constant char kvalues_fp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 };
 
+// Each NVFP4 byte encodes two weights eight columns apart. A 512-byte
+// table gives us both signed magnitudes with one indexed load per byte.
+#define FP4_ROW(h) char2(0,h), char2(1,h), char2(2,h), char2(3,h), \
+    char2(4,h), char2(6,h), char2(8,h), char2(12,h), \
+    char2(0,h), char2(-1,h), char2(-2,h), char2(-3,h), \
+    char2(-4,h), char2(-6,h), char2(-8,h), char2(-12,h)
+constant char2 ink2_fp4_pairs[256] = {
+    FP4_ROW(0), FP4_ROW(1), FP4_ROW(2), FP4_ROW(3),
+    FP4_ROW(4), FP4_ROW(6), FP4_ROW(8), FP4_ROW(12),
+    FP4_ROW(0), FP4_ROW(-1), FP4_ROW(-2), FP4_ROW(-3),
+    FP4_ROW(-4), FP4_ROW(-6), FP4_ROW(-8), FP4_ROW(-12),
+};
+#undef FP4_ROW
+
 #define N_EMBD 2304
 #define N_HEAD 24
 #define N_HEAD_KV 8
@@ -1098,7 +1112,9 @@ static inline float ue4m3(uchar x) {
     float m = (float)(x & 7);
     // both branches return raw * 0.5 (ggml ggml_ue4m3_to_fp32)
     if (e == 0) return m * 0.0009765625f; // m * 2^-9 * 0.5
-    return (1.0f + m / 8.0f) * exp2((float)(e - 7)) * 0.5f;
+    // Rebase the normal exponent from 7 to 127 and fold in the factor
+    // of 1/2. The three mantissa bits occupy the top of the FP32 fraction.
+    return as_type<float>((uint(x & 127) + ((127u - 7u - 1u) << 3)) << 20);
 }
 // 6-bit scale/min unpacking (Q4_K / Q5_K), j in 0..7.
 static inline void k4_scale_min(uchar j, device const uchar *q, thread uchar &d, thread uchar &m) {
@@ -2881,8 +2897,7 @@ static inline void dequant_iq1_s(device const uchar *blk, uint il, thread float4
         uint idx = (uint)qs[2 * sel + g] | (((qh >> (3 * (2 * sel + g))) & 7) << 8);
         ulong grid = iq1s_grid[idx];
         for (uint u = 0; u < 8; ++u) {
-            int b = (int)((grid >> (8 * u)) & 0xFF);
-            if (b >= 128) b -= 256;
+            char b = char(grid >> (8 * u));
             reg[2 * g + u / 4][u % 4] = dl * ((float)b + delta);
         }
     }
@@ -2956,9 +2971,9 @@ static inline void dequant_nvfp4(device const uchar *blk, uint il, thread float4
     float d = ue4m3(blk[il]);
     device const uchar *qs = blk + 4 + il * 8;
     for (uint j = 0; j < 8; ++j) {
-        uchar b = qs[j];
-        reg[j / 4][j % 4] = d * (float)kvalues_fp4[b & 0xF];
-        reg[2 + j / 4][j % 4] = d * (float)kvalues_fp4[b >> 4];
+        float2 pair = d * float2(ink2_fp4_pairs[qs[j]]);
+        reg[j / 4][j % 4] = pair.x;
+        reg[2 + j / 4][j % 4] = pair.y;
     }
 }
 

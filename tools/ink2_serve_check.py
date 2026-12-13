@@ -57,6 +57,27 @@ def main():
     cold, _, cached = request(follow)
     assert cached == 0 and cold == warm
 
+    # Replay the full assistant turn (including any reasoning). The final
+    # sampled token at the length limit has not been fed to the model yet.
+    prompt = [user("List the numbers from 1 to 100 in ascending order separated by commas.")]
+    assistant, size, _ = request(prompt, limit=160)
+    follow = prompt + [assistant, user("Which is the first number?")]
+    warm, _, cached = request(follow)
+    assert cached == size + 159, "expected the live KV and conv state after 159 forwards"
+    request([user("Reset")], limit=1)
+    cold, _, cached = request(follow)
+    assert cached == 0 and cold == warm
+
+    # A changed answer still shares the prompt, but must not inherit any
+    # decode state from the original answer.
+    request(prompt)
+    edited = prompt + [{"role": "assistant", "content": "42."}, user("Repeat that.")]
+    warm, _, cached = request(edited)
+    assert cached == size
+    request([user("Reset")], limit=1)
+    cold, _, cached = request(edited)
+    assert cached == 0 and cold == warm
+
 
 if __name__ == "__main__":
     main()
