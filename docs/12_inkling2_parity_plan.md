@@ -1,8 +1,78 @@
 # Inkling 2 Mini — Metal engine design and performance gates
 
-## Current implementation plan (2026-12-05)
+## Default engine (2026-12-13)
 
-**Batched Metal forward is implemented behind `INK2_BATCH_PREFILL=1`.**
+### Decode tuning
+
+The split-KV kernel fetches pairs of positions before updating the online
+softmax in order. The default is now up to eight groups per query head
+(`INK2_ATTN_NWG`), with one group through 128 positions. Small floating-point
+projections use one row per SIMD group, Q6_K and fused expert gate/up use
+four, and the LM head and expert down retain eight. The last matvec tile
+duplicates the last valid weight row for unused lanes.
+
+M1 Pro, same UD-IQ2_XXS GGUF, old/new/new/old release binaries, mean of
+two runs per binary (`--inkling2-bench --ctx 2048 --lens 32,376,1024 -n 32`):
+
+| Actual prompt tokens | Before decode tok/s | After decode tok/s |
+|---:|---:|---:|
+| 37 | 16.66 | 17.32 |
+| 385 | 16.22 | 17.10 |
+| 1033 | 15.08 | 16.57 |
+
+Prefill stayed within 1%. `[A14]`, `[A15]`, `[C2]` and the 30-token greedy
+reference passed. Run benchmarks with the server stopped; a competing model
+instance caused severe paging on the 16 GB machine. `--ink2-op-bench` now
+counts the LM head once per token and times the selected KV path including
+append and merge. The isolated times include alternative configurations.
+
+### Prefill and serving
+
+`INK2_BATCH_PREFILL=0` selects the older FP16 KV path. The default uses
+FP32 KV, a 512-row prompt chunk, and compact expert tiles. `INK2_CHUNK`
+can reduce the number of rows per dispatch. Only the legacy expert kernel
+uses fixed 128-entry buckets.
+
+The Metal matrix kernels store contiguous weight vectors and transpose at
+fragment load. Each lane gathers two activation vectors, with the expert
+route resolved outside the K loop. SIMD groups with no tokens skip matrix
+work but still participate in barriers. Prefill shares a KV load among
+three query heads; decode retains split-KV. The IQ4_XS LM head expands
+directly into its final shared allocation on Metal.
+
+Warm M1 Pro runs (`--inkling2-bench --ctx 1024 --lens 160,376,160,376 -n 16`,
+UD-IQ2_XXS) measured 96–97 and 118 prompt tok/s at 169 and 385 actual tokens,
+and 16.5–16.7 decode tok/s. Previous defaults measured 18.4 and 18.2 prompt
+tok/s. The same-GGUF `llama-bench -p 169,385 -n 16 -r 1` measured 105.5,
+110.3 and 16.5 tok/s. The harnesses use different token sequences and decode
+contexts; these numbers are not a paired comparison. For identical prompt
+text use `tools/ink2_bench.py --model "$MODEL" --llama "$(which llama-cli)"
+--lens 160,376 --gen 16 --ctx 1024 --runs 1`.
+
+One such paired run with llama-cli b12774 after GPU head expansion:
+
+| Nominal length | Ours prompt / decode | llama-cli prompt / decode |
+|---|---:|---:|
+| 160 | 77.8 / 16.6 | 87.6 / 16.0 |
+| 376 | 105.9 / 16.1 | 101.6 / 16.0 |
+
+These are single-run tok/s, not evidence of a consistent lead. Measured
+model load time fell from 3.69 s to 0.66 s with GPU head expansion.
+
+Serve with `--inkling2-serve "$MODEL" --ctx 2048 --port 8080` and run
+`python3 tools/ink2_serve_check.py` against an idle instance. The single
+worker checkpoints the last prompt, including its next greedy token, conv
+state and the sliding-window rows that generation might overwrite. Only
+exact token prefixes qualify. Changing an earlier message resets the state.
+Streaming clients receive a finish reason and `[DONE]`; closing the stream
+cancels remaining work at the next chunk or token boundary.
+Use `--wrap` on the check script to force sliding-window eviction. With
+1,166 cached tokens a 12-token follow-up took 1.42 s vs 12.18 s cold and
+returned the same response.
+
+## Earlier implementation (2026-12-05)
+
+**Batched Metal forward was initially opt-in (`INK2_BATCH_PREFILL=1`).**
 `src/inkling2/prefill.rs` uses the shared 48-visit schedule, FP32 operand tiles,
 one compact route map for both expert projections, batched short convs and
 staged FP32 KV. Attention dispatches all query rows together; it does not yet
@@ -38,9 +108,6 @@ This is a consistency fix, not evidence that the FP16 cache is wrong: the
 decode-only path has always used FP16 KV and still matches llama.cpp's 30 greedy
 tokens. Comparing two different implementations through a lossy store is what
 was fragile. Cost: FP32 KV doubles cache bytes (~0.3 GB at 2k context here).
-
-The opt-in remains explicit because of the larger cache and the remaining
-throughput gap to llama.cpp.
 
 Target **single-request inference on M1 Pro**, using the same
 `Inkling-2-Mini-UD-IQ2_XXS.gguf` and the existing serial OpenAI endpoint.

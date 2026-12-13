@@ -2,7 +2,6 @@
 //! demand from `src/shaders/inkling2.metal`, mirroring the dsv4 context).
 
 use metal::*;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -24,6 +23,7 @@ pub struct InkMetal {
     pub device: Device,
     pub queue: CommandQueue,
     pub embed_iq4xs: ComputePipelineState,
+    pub(super) expand_head: ComputePipelineState,
     pub matvec_f32: ComputePipelineState,
     pub matvec_bf16: ComputePipelineState,
     pub matvec_q8_0: ComputePipelineState,
@@ -37,7 +37,10 @@ pub struct InkMetal {
     pub mv8_q8_0: ComputePipelineState,
     pub mv8_q4_k: ComputePipelineState,
     pub mv8_q5_k: ComputePipelineState,
-    pub mv8_q6_k: ComputePipelineState,
+    pub mv4_q6_k: ComputePipelineState,
+    pub mv1_f32: ComputePipelineState,
+    pub mv1_f16: ComputePipelineState,
+    pub mv1_bf16: ComputePipelineState,
     pub mv_q6k_vec: ComputePipelineState,
     pub mix_par: ComputePipelineState,
     pub ctrl_scale: ComputePipelineState,
@@ -133,17 +136,15 @@ impl InkMetal {
     pub fn new() -> Arc<Self> {
         let device = Device::system_default().expect("No Metal GPU");
         let queue = device.new_command_queue();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
-        let mut src = std::fs::read_to_string(root.join("inkling2.metal")).unwrap_or_else(|e| {
-            panic!("Failed to read inkling2.metal: {}", e);
-        });
-        src.push_str(include_str!("../shaders/inkling2_prefill.metal"));
+        let src = concat!(
+            include_str!("../shaders/inkling2.metal"),
+            "\n",
+            include_str!("../shaders/inkling2_prefill.metal")
+        );
         let options = CompileOptions::new();
-        // exact exp/tanh/division: the model was validated against llama.cpp's
-        // precise kernels, and a fast-math approximation would blur parity.
         options.set_fast_math_enabled(true);
         let library = device
-            .new_library_with_source(&src, &options)
+            .new_library_with_source(src, &options)
             .unwrap_or_else(|e| panic!("Failed to compile inkling2 Metal shaders: {e}"));
         let get = |name: &str| -> ComputePipelineState {
             let func = library
@@ -179,7 +180,10 @@ impl InkMetal {
         let p_mv8_q8_0 = get("ink2_mv8_q8_0");
         let p_mv8_q4_k = get("ink2_mv8_q4_k");
         let p_mv8_q5_k = get("ink2_mv8_q5_k");
-        let p_mv8_q6_k = get("ink2_mv8_q6_k");
+        let p_mv4_q6_k = get("ink2_mv4_q6_k");
+        let mv1_f32 = get("ink2_mv1_f32");
+        let mv1_f16 = get("ink2_mv1_f16");
+        let mv1_bf16 = get("ink2_mv1_bf16");
         let p_mv_q6k_vec = get("ink2_mv_q6k_vec");
         let p_mix_par = get("ink2_mix_par");
         let p_ctrl_scale = get("ink2_ctrl_scale");
@@ -191,10 +195,10 @@ impl InkMetal {
         let p_attn_merge = get("ink2_attn_merge");
         let p_mv8_iq3xxs = get("ink2_mv8_iq3_xxs");
         let p_mv8_iq4xs = get("ink2_mv8_iq4_xs");
-        let p_gu_iq1_s_r8 = get("ink2_gu16_iq1_s");
-        let p_gu_iq2_xxs_r8 = get("ink2_gu16_iq2_xxs");
-        let p_gu_iq2_xs_r8 = get("ink2_gu16_iq2_xs");
-        let p_gu_iq2_s_r8 = get("ink2_gu16_iq2_s");
+        let p_gu_iq1_s_r4 = get("ink2_gu16_iq1_s");
+        let p_gu_iq2_xxs_r4 = get("ink2_gu16_iq2_xxs");
+        let p_gu_iq2_xs_r4 = get("ink2_gu16_iq2_xs");
+        let p_gu_iq2_s_r4 = get("ink2_gu16_iq2_s");
         let p_dn_q2_0_r8 = get("ink2_dn16_q2_0");
         let p_dn_nvfp4_r8 = get("ink2_dn16_nvfp4");
         let p_rms_norm = get("ink2_rms_norm");
@@ -254,7 +258,8 @@ impl InkMetal {
         let p_zero = get("ink2_zero");
         let p_sig_mul = get("ink2_sigmoid_mul");
         Arc::new(Self {
-            prefill: (std::env::var("INK2_BATCH_PREFILL").as_deref() == Ok("1"))
+            expand_head: get("ink2_expand_head"),
+            prefill: (std::env::var("INK2_BATCH_PREFILL").as_deref() != Ok("0"))
                 .then(|| super::prefill::Pipelines::new(get)),
             device,
             queue,
@@ -272,7 +277,10 @@ impl InkMetal {
             mv8_q8_0: p_mv8_q8_0,
             mv8_q4_k: p_mv8_q4_k,
             mv8_q5_k: p_mv8_q5_k,
-            mv8_q6_k: p_mv8_q6_k,
+            mv4_q6_k: p_mv4_q6_k,
+            mv1_f32,
+            mv1_f16,
+            mv1_bf16,
             mv_q6k_vec: p_mv_q6k_vec,
             mix_par: p_mix_par,
             ctrl_scale: p_ctrl_scale,
@@ -284,10 +292,10 @@ impl InkMetal {
             attn_merge: p_attn_merge,
             mv8_iq3_xxs: p_mv8_iq3xxs,
             mv8_iq4_xs: p_mv8_iq4xs,
-            gu16_iq1_s: p_gu_iq1_s_r8,
-            gu16_iq2_xxs: p_gu_iq2_xxs_r8,
-            gu16_iq2_xs: p_gu_iq2_xs_r8,
-            gu16_iq2_s: p_gu_iq2_s_r8,
+            gu16_iq1_s: p_gu_iq1_s_r4,
+            gu16_iq2_xxs: p_gu_iq2_xxs_r4,
+            gu16_iq2_xs: p_gu_iq2_xs_r4,
+            gu16_iq2_s: p_gu_iq2_s_r4,
             dn16_q2_0: p_dn_q2_0_r8,
             dn16_nvfp4: p_dn_nvfp4_r8,
             rms_norm: p_rms_norm,
@@ -354,9 +362,8 @@ impl InkMetal {
             use_vec_mv: AtomicBool::new(std::env::var("INK2_MV_VEC").map(|v| v == "1").unwrap_or(false)),
             use_par_small: AtomicBool::new(std::env::var("INK2_PAR_SMALL").map(|v| v != "0").unwrap_or(true)),
             attn_nwg: AtomicUsize::new(
-                // 4 groups per head measured best at ~400 positions (decode +15.6%
-            // over the single pass, and prefill +9%); 1 = single pass.
-            std::env::var("INK2_ATTN_NWG").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).min(8),
+                // Up to eight groups per head; keep at least 32 rows per group.
+                std::env::var("INK2_ATTN_NWG").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).min(8),
             ),
             mv_rpp: AtomicUsize::new(
                 std::env::var("INK2_MV_RPP").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).clamp(1, 8),
@@ -434,22 +441,23 @@ impl InkMetal {
         x_off: u64,
         y: &Buffer,
     ) {
-                let pipe = match w.ty {
-            ggml_type::F32 => &self.mv8_f32,
-            ggml_type::F16 => &self.mv8_f16,
-            ggml_type::BF16 => &self.mv8_bf16,
-            ggml_type::Q8_0 => &self.mv8_q8_0,
-            ggml_type::Q4_K => &self.mv8_q4_k,
-            ggml_type::Q5_K => &self.mv8_q5_k,
-            ggml_type::Q6_K => {
-                if self.use_vec_mv.load(std::sync::atomic::Ordering::Relaxed) {
-                    &self.mv_q6k_vec
-                } else {
-                    &self.mv8_q6_k
-                }
-            }
-            ggml_type::IQ3_XXS => &self.mv8_iq3_xxs,
-            ggml_type::IQ4_XS => &self.mv8_iq4_xs,
+        // A wide tile only launches 3-4 SIMD groups for sink and conv
+        // projections. Keep those parallel, and reuse inputs on large matrices.
+        let vector = w.ty == ggml_type::Q6_K && self.use_vec_mv.load(Ordering::Relaxed);
+        let (pipe, rpp) = match w.ty {
+            ggml_type::F32 if w.rows <= 64 => (&self.mv1_f32, 1),
+            ggml_type::F16 if w.rows <= 64 => (&self.mv1_f16, 1),
+            ggml_type::BF16 if w.rows <= 64 => (&self.mv1_bf16, 1),
+            ggml_type::F32 => (&self.mv8_f32, 8),
+            ggml_type::F16 => (&self.mv8_f16, 8),
+            ggml_type::BF16 => (&self.mv8_bf16, 8),
+            ggml_type::Q8_0 => (&self.mv8_q8_0, 8),
+            ggml_type::Q4_K => (&self.mv8_q4_k, 8),
+            ggml_type::Q5_K => (&self.mv8_q5_k, 8),
+            ggml_type::Q6_K if vector => (&self.mv_q6k_vec, self.mv_rpp.load(Ordering::Relaxed) as u32),
+            ggml_type::Q6_K => (&self.mv4_q6_k, 4),
+            ggml_type::IQ3_XXS => (&self.mv8_iq3_xxs, 8),
+            ggml_type::IQ4_XS => (&self.mv8_iq4_xs, 8),
             other => panic!("ink2 matvec: unsupported weight type {}", other),
         };
         enc.set_compute_pipeline_state(pipe);
@@ -460,23 +468,11 @@ impl InkMetal {
         let n_rows = w.rows as u32;
         enc.set_bytes(3, 4, &in_dim as *const u32 as *const _);
         enc.set_bytes(4, 4, &n_rows as *const u32 as *const _);
-        // Rows per warp for the vectorised Q6_K kernel: fewer rows per warp
-        // means more warps in flight, which is what the streaming matvecs are
-        // bound by (INK2_MV_RPP, default 2).
-        let rpp = self.mv_rpp.load(std::sync::atomic::Ordering::Relaxed) as u32;
-        if w.ty == ggml_type::Q6_K && self.use_vec_mv.load(std::sync::atomic::Ordering::Relaxed) {
+        if vector {
             enc.set_bytes(5, 4, &rpp as *const u32 as *const _);
-            let tg = MTLSize {
-                width: (w.rows as u64 + rpp as u64 - 1) / rpp as u64,
-                height: 1,
-                depth: 1,
-            };
-            let th = MTLSize { width: 32, height: 1, depth: 1 };
-            enc.dispatch_thread_groups(tg, th);
-            return;
         }
         let tg = MTLSize {
-            width: (w.rows as u64 + 7) / 8,
+            width: n_rows.div_ceil(rpp).into(),
             height: 1,
             depth: 1,
         };
@@ -761,6 +757,11 @@ impl InkMetal {
         enc.dispatch_thread_groups(tg, th);
     }
 
+    pub(super) fn decode_groups(&self, n_pos: u32) -> u32 {
+        let nwg = self.attn_nwg.load(Ordering::Relaxed) as u32;
+        if n_pos > 128 { nwg.min(n_pos / 32).max(1) } else { 1 }
+    }
+
     /// Split-KV decode attention: `nwg` position groups per head, then a merge.
     /// Falls back to the single-pass kernel for short ranges (see `attn_nwg`).
     #[allow(clippy::too_many_arguments)]
@@ -1022,9 +1023,9 @@ impl InkMetal {
         enc.set_buffer(2, Some(ids), 0);
         enc.set_buffer(3, Some(scales), 0);
         enc.set_buffer(4, Some(h), 0);
-        // 8 experts x ceil(N_FF / 8) row blocks
+        // Four gate/up pairs per SIMD group (eight accumulators).
         let tg = MTLSize {
-            width: 8 * ((1152u64 + 7) / 8),
+            width: 8 * 1152 / 4,
             height: 1,
             depth: 1,
         };
@@ -1054,7 +1055,7 @@ impl InkMetal {
         enc.set_buffer(3, Some(scales), 0);
         enc.set_buffer(4, Some(out), 0);
         let tg = MTLSize {
-            width: 8 * ((2304u64 + 7) / 8),
+            width: 8 * 2304 / 8,
             height: 1,
             depth: 1,
         };

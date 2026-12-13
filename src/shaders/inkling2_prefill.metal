@@ -71,10 +71,12 @@ kernel void ink2_prefill_conv(
     out[t * ch + c] = (v[3] + sum) * scale;
 }
 
-// Same causal recurrence as decode; the grid parallelizes over query rows.
+// Each prefill SIMD group walks one KV head once for all three query
+// heads. Decode uses one group per query head to keep enough work in flight.
 // The new rows are staged in their cache representation until all queries
 // finish, since a later ring write can overwrite an earlier query's history.
-kernel void ink2_prefill_attn(
+template <uint Heads>
+kernel void ink2_causal(
     device const float *q [[buffer(0)]],
     device const float *old_k [[buffer(1)]],
     device const float *old_v [[buffer(2)]],
@@ -88,34 +90,47 @@ kernel void ink2_prefill_attn(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint head = tg.x, token = tg.y, pos = pos0 + token;
+    const uint head = tg.x * Heads, token = tg.y, pos = pos0 + token;
     const uint qoff = (token * N_HEAD + head) * HEAD_DIM + lane * 4;
     const uint koff = (head / (N_HEAD / N_HEAD_KV)) * HEAD_DIM + lane * 4;
-    const float4 query = *(device const float4 *)(q + qoff);
+    float4 query[Heads], acc[Heads];
+    float max_score[Heads], denominator[Heads];
+    for (uint h = 0; h < Heads; ++h) {
+        query[h] = *(device const float4 *)(q + qoff + h * HEAD_DIM);
+        acc[h] = 0.0f;
+        max_score[h] = -INFINITY;
+        denominator[h] = 0.0f;
+    }
     device const float *bias = table + (token * N_HEAD + head) * (EXTENT + 1);
     const uint start = window && pos + 1 > window ? pos + 1 - window : 0;
-    float max_score = -INFINITY, denominator = 0.0f;
-    float4 acc = 0.0f;
     for (uint p = start; p <= pos; ++p) {
         bool staged = p >= pos0;
         uint row = staged ? p - pos0 : (window ? p % cap : p);
         uint offset = row * KV_DIM + koff;
         float4 key = float4(*(device const float4 *)((staged ? new_k : old_k) + offset));
         float4 value = float4(*(device const float4 *)((staged ? new_v : old_v) + offset));
-        float score = simd_sum(dot(query, key)) * kAttnScale + bias[min(pos - p, uint(EXTENT))];
-        float next_max = max(max_score, score);
-        float old_weight = max_score == -INFINITY ? 0.0f : exp(max_score - next_max);
-        float weight = exp(score - next_max);
-        denominator = denominator * old_weight + weight;
-        acc = acc * old_weight + value * weight;
-        max_score = next_max;
+        for (uint h = 0; h < Heads; ++h) {
+            float score = simd_sum(dot(query[h], key)) * kAttnScale
+                        + bias[h * (EXTENT + 1) + min(pos - p, uint(EXTENT))];
+            float next_max = max(max_score[h], score);
+            float old_weight = max_score[h] == -INFINITY ? 0.0f : exp(max_score[h] - next_max);
+            float weight = exp(score - next_max);
+            denominator[h] = denominator[h] * old_weight + weight;
+            acc[h] = acc[h] * old_weight + value * weight;
+            max_score[h] = next_max;
+        }
     }
     // Apply the sink after accumulating KV, as in the decode kernel.
-    float with_sink = max(max_score, 0.0f);
-    float kv_weight = exp(max_score - with_sink);
-    denominator = denominator * kv_weight + exp(-with_sink);
-    *(device float4 *)(out + qoff) = (acc * kv_weight) / denominator;
+    for (uint h = 0; h < Heads; ++h) {
+        float with_sink = max(max_score[h], 0.0f);
+        float kv_weight = exp(max_score[h] - with_sink);
+        denominator[h] = denominator[h] * kv_weight + exp(-with_sink);
+        *(device float4 *)(out + qoff + h * HEAD_DIM) = (acc[h] * kv_weight) / denominator[h];
+    }
 }
+
+template [[host_name("ink2_prefill_attn")]] kernel decltype(ink2_causal<1>) ink2_causal<1>;
+template [[host_name("ink2_prefill_gqa")]] kernel decltype(ink2_causal<3>) ink2_causal<3>;
 
 kernel void ink2_prefill_commit_kv(
     device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],

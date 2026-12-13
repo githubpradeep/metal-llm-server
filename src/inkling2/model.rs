@@ -462,7 +462,7 @@ impl Inkling2GpuModel {
         let prefill = metal.prefill.as_ref().map(|_| super::prefill::Scratch::new(&metal));
         let default_chunk = if prefill.is_some() { super::forward::CHUNK } else { 8 };
         let chunk = std::env::var("INK2_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(default_chunk).clamp(1, super::forward::CHUNK);
+            .unwrap_or(default_chunk).clamp(1, if prefill.is_some() { super::forward::CHUNK } else { 128 });
 
         Ok(Self {
             gguf,
@@ -501,10 +501,9 @@ impl Inkling2GpuModel {
 
     pub fn reset_state(&mut self) {
         for slot in 0..self.cfg.n_slots {
-            let kv = &self.kv[slot];
+            // Causal reads are bounded by pos; every reachable KV row is
+            // overwritten before use. Only the recurrent history needs clearing.
             unsafe {
-                std::ptr::write_bytes(kv.k.contents() as *mut u8, 0, kv.k.length() as usize);
-                std::ptr::write_bytes(kv.v.contents() as *mut u8, 0, kv.v.length() as usize);
                 let cs = &self.conv_state[slot];
                 std::ptr::write_bytes(cs.contents() as *mut u8, 0, cs.length() as usize);
             }
@@ -544,7 +543,30 @@ fn linear_output(
     let row_bytes = in_dim / blk_elems * blk_bytes;
     assert!(raw.len() >= rows * row_bytes, "output.weight too small");
 
-    let mut f16 = vec![0u16; rows * in_dim];
+    let buf = metal.device.new_buffer(
+        (rows * in_dim * 2) as u64, MTLResourceOptions::StorageModeShared,
+    );
+    if info.ggml_type == ggml_type::IQ4_XS && in_dim % 256 == 0 {
+        let input = metal.buffer_from_slice_no_copy(raw);
+        let cb = metal.queue.new_command_buffer();
+        let enc = metal.new_encoder(cb);
+        enc.set_compute_pipeline_state(&metal.expand_head);
+        enc.set_buffer(0, Some(&input), 0);
+        enc.set_buffer(1, Some(&buf), 0);
+        enc.dispatch_threads(
+            metal::MTLSize { width: (rows * in_dim / 16) as u64, height: 1, depth: 1 },
+            metal::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        if cb.status() != metal::MTLCommandBufferStatus::Completed {
+            return Err("Metal LM head expansion failed".into());
+        }
+        return Ok(GpuW { buf, ty: ggml_type::F16, rows, in_dim });
+    }
+    // Non-IQ4 formats also write directly to the final shared allocation.
+    let f16 = unsafe { std::slice::from_raw_parts_mut(buf.contents().cast::<u16>(), rows * in_dim) };
     const NT: usize = 10;
     let per = (rows + NT - 1) / NT;
     {
@@ -572,9 +594,8 @@ fn linear_output(
         });
     }
 
-    let bytes: Vec<u8> = f16.iter().flat_map(|v| v.to_le_bytes()).collect();
     Ok(GpuW {
-        buf: metal.buffer_from_slice_parallel(&bytes),
+        buf,
         ty: ggml_type::F16,
         rows,
         in_dim,

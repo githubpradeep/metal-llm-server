@@ -27,7 +27,7 @@ const Q_DIM: usize = 3072;
 
 /// Tokens advanced per prefill chunk (also the depth of the multi-token
 /// scratch buffers, see `InkScratch::CHUNK`).
-pub const CHUNK: usize = 128;
+pub const CHUNK: usize = 512;
 
 const CUR_BYTES: u64 = N_EMBD as u64 * 4;
 /// Bucket capacity per expert (matches the shader's MAXT).
@@ -209,9 +209,8 @@ fn layer_step(
     if !m.ablate_attn {
         metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, sinks_buf, sinks_off, &sc.table);
         // Small ranges cost less in one pass; split longer ranges by KV position.
-        let nwg = metal.attn_nwg.load(std::sync::atomic::Ordering::Relaxed) as u32;
         let n_pos = if kv.window != 0 { (pos + 1).min(kv.window) } else { pos + 1 };
-        let groups = if n_pos > 128 { nwg.min(n_pos / 32).max(1) } else { 1 };
+        let groups = metal.decode_groups(n_pos);
         if m.prefill.is_some() {
             super::prefill::attend_token(enc, m, slot, pos, groups);
         } else {
@@ -429,6 +428,12 @@ fn encode_messages(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, phy
 /// token-inner. Returns the greedy next token after the last chunk token (only
 /// meaningful when `want_logits`).
 pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) -> u32 {
+    // The server worker has no Cocoa event loop to drain temporary command
+    // buffers and encoders. Their GPU work is complete at the chunk boundary.
+    metal::objc::rc::autoreleasepool(|| execute_chunk(m, tokens, want_logits))
+}
+
+fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) -> u32 {
     assert!(!tokens.is_empty() && tokens.len() <= CHUNK);
     let n = tokens.len();
     let metal = m.metal.clone();
@@ -446,7 +451,8 @@ pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool
     ].into_iter().all(|ablate| !ablate);
     let batch_swa_only = std::env::var("INK2_BATCH_DENSE").as_deref() == Ok("2");
     let batch_dense = m.batch_dense && n > 1;
-    let grouped = m.moe_gemm && n > 1;
+    // Only the legacy grouped kernel has a fixed per-expert bucket.
+    let grouped = m.moe_gemm && n > 1 && n <= MAXT as usize;
     let visit = |m: &mut Inkling2GpuModel, slot, ip, pass| {
         if full_batch {
             super::prefill::layer(enc, m, slot, ip, pass, pos0, n);

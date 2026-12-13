@@ -13,7 +13,6 @@ use super::metal_ctx::GpuW;
 use super::Inkling2GpuModel;
 
 const N_EMBD: usize = 2304;
-use crate::inkling2::forward::cur_off;
 
 /// Bytes a quantized row occupies for `in_dim` values.
 fn row_bytes(ty: u32, in_dim: usize) -> usize {
@@ -71,17 +70,11 @@ pub fn run(m: &mut Inkling2GpuModel) {
     let full = (0..n_layers)
         .find(|&s| cfg.slot_full_attn[s] && cfg.slot_pass[s] > 0)
         .unwrap_or(0);
-    let swa = (0..n_layers)
-        .find(|&s| !cfg.slot_full_attn[s] && cfg.slot_pass[s] > 0)
-        .unwrap_or(0);
     let layer = m.layers[cfg.slot_phys[core]].clone();
     let full_layer = m.layers[cfg.slot_phys[full]].clone();
-    let _ = swa;
 
     let mut rows: Vec<Row> = Vec::new();
     let sc = m.scratch.clone();
-    let pos = 512u32;
-    let cap = m.kv[full].cap;
 
     // ---- attention projections (Q6_K / Q8_0 mix)
     for (name, w, per) in [
@@ -99,11 +92,12 @@ pub fn run(m: &mut Inkling2GpuModel) {
         } else {
             &m.scratch.q_raw
         };
-        let x = &m.scratch.in_qn;
+        let x = if w.in_dim > N_EMBD { &sc.attn_gated } else { &sc.in_qn };
         let w: &GpuW = w;
         let ms = time(&metal, 20, |enc| metal.encode_matvec(enc, w, x, 0, out));
         let bytes = row_bytes(w.ty, w.in_dim) as f64 * w.rows as f64;
-        rows.push(Row { name: name.to_string(), per_token: per * n_layers, ms, bytes });
+        let per_token = if name == "matvec lm_head" { 1 } else { per * n_layers };
+        rows.push(Row { name: name.to_string(), per_token, ms, bytes });
     }
 
     // ---- dynamic conv taps (full-attn layers only)
@@ -121,11 +115,8 @@ pub fn run(m: &mut Inkling2GpuModel) {
         let ms = time(&metal, 20, |enc| {
             metal.encode_control(enc, &sc.attn_in, 0, &sc.msg, 0, &c.down, &c.gain, &c.forget, &sc.in_qn)
         });
-        // 3 attention controls on full layers + 1 on SWA, plus 1 FFN control
-        let n_ctrl: usize = (0..n_layers)
-            .filter(|&s| cfg.slot_pass[s] > 0)
-            .map(|s| if cfg.slot_full_attn[s] { 4 } else { 2 })
-            .sum();
+        // Q, K, V and FFN each have their own control on repeated visits.
+        let n_ctrl = cfg.slot_pass.iter().filter(|&&pass| pass > 0).count() * 4;
         rows.push(Row { name: "control (serial)".to_string(), per_token: n_ctrl, ms, bytes: 0.0 });
         let ms_p = time(&metal, 20, |enc| {
             metal.encode_control_par(enc, &sc.attn_in, 0, &sc.msg, 0, &c.down, &c.gain, &c.forget,
@@ -204,22 +195,28 @@ pub fn run(m: &mut Inkling2GpuModel) {
 
     // ---- KV append + rel table + attention
     {
-        let kv = &m.kv[core];
-        let ms_ap = time(&metal, 20, |enc| {
-            metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, false)
-        });
+        let kv = &m.kv[full];
         let ms_tb = time(&metal, 20, |enc| {
             metal.encode_table_build(enc, &layer.rel_bias, &sc.r, 0, &sc.sinks, 0, &sc.table)
         });
-        let _ = cap;
-        rows.push(Row { name: "kv append".to_string(), per_token: n_layers, ms: ms_ap, bytes: 0.0 });
         rows.push(Row { name: "rel table build".to_string(), per_token: n_layers, ms: ms_tb, bytes: 0.0 });
         for ctx in [128u32, 512, 1024] {
-            let kv = &m.kv[core];
-            let ms_at = time(&metal, 4, |enc| {
-                metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, ctx, kv.cap, 0)
+            let groups = metal.decode_groups(ctx);
+            let pos = ctx - 1;
+            let ms_at = time(&metal, 20, |enc| {
+                if m.prefill.is_some() {
+                    super::prefill::attend_token(enc, m, full, pos, groups);
+                } else {
+                    metal.encode_kv_append(enc, &kv.k, &kv.v, &sc.k, &sc.v, pos, kv.cap, false);
+                    if groups > 1 {
+                        metal.encode_attn_split(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table,
+                            &sc.attn_out, &sc.attn_sm, pos, kv.cap, 0, groups, false);
+                    } else {
+                        metal.encode_attn(enc, &sc.q, 0, &kv.k, &kv.v, &sc.table, &sc.attn_out, pos, kv.cap, 0);
+                    }
+                }
             });
-            rows.push(Row { name: match ctx { 128 => "attention @128", 512 => "attention @512", _ => "attention @1024" }.to_string(), per_token: n_layers, ms: ms_at, bytes: 0.0 });
+            rows.push(Row { name: format!("KV+attn @{ctx} x{groups}"), per_token: n_layers, ms: ms_at, bytes: 0.0 });
         }
     }
 
@@ -242,7 +239,6 @@ pub fn run(m: &mut Inkling2GpuModel) {
     }
 
     // ---- report
-    let total: f64 = rows.iter().map(|r| r.per_token as f64 * r.ms).sum();
     println!("{:>24} {:>7} {:>10} {:>10} {:>8}", "op", "count", "ms/call", "ms/token", "GB/s");
     println!("{}", "-".repeat(64));
     let mut sorted: Vec<&Row> = rows.iter().collect();
@@ -259,7 +255,5 @@ pub fn run(m: &mut Inkling2GpuModel) {
         );
     }
     println!("{}", "-".repeat(64));
-    println!("{:>24} {:>7} {:>10} {:>10.2}", "sum", "", "", total);
-    let _ = cur_off;
-    let _ = sc;
+    println!("Isolated estimates; control variants and attention lengths are alternatives.");
 }

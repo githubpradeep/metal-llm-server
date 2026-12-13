@@ -22,6 +22,7 @@ pub mod opbench;
 mod prefill;
 pub mod serve;
 pub mod test;
+mod tools;
 
 pub use config::Inkling2Config;
 pub use model::Inkling2GpuModel;

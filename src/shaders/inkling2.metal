@@ -1326,6 +1326,31 @@ static inline void dequant_iq4_xs(device const uchar *blk, uint il, thread float
     }
 }
 
+// The CPU loader truncates mantissas, whereas a Metal half cast rounds to
+// nearest. Preserve gpu::f32_to_f16 bit-for-bit when expanding the LM head.
+static inline ushort ink2_truncate_half(float value) {
+    uint bits = as_type<uint>(value);
+    uint sign = (bits >> 16) & 0x8000;
+    int exponent = int((bits >> 23) & 255) - 112;
+    uint mantissa = (bits >> 13) & 1023;
+    if (exponent < -10) return ushort(sign);
+    if (exponent <= 0) return ushort(sign | ((mantissa | 1024u) >> (1 - exponent)));
+    if (exponent >= 31) return ushort(sign | 0x7c00);
+    return ushort(sign | (uint(exponent) << 10) | mantissa);
+}
+
+kernel void ink2_expand_head(device const uchar *weights [[buffer(0)]],
+                             device ushort4 *out [[buffer(1)]],
+                             uint i [[thread_position_in_grid]]) {
+    float4x4 values;
+    dequant_iq4_xs(weights + (i / 16) * 136, i % 16, values);
+    for (uint j = 0; j < 4; ++j) {
+        float4 v = values[j];
+        out[i * 4 + j] = ushort4(ink2_truncate_half(v.x), ink2_truncate_half(v.y),
+                                  ink2_truncate_half(v.z), ink2_truncate_half(v.w));
+    }
+}
+
 // ===========================================================================
 // Row-batched matvecs: y[row] = dot(x, W_row), NR8 rows per threadgroup with
 // the 32 activations of a chunk held in registers and reused across the rows.
@@ -1580,8 +1605,8 @@ static inline float dchunk_iq4_xs(device const uchar *blk, uint c, thread const 
 }
 
 // Rows of a row-batched matvec: threads of one simdgroup walk the flattened
-// (block, chunk) space of a row, NR8 rows share the loaded activations.
-#define MATVEC_NR8(name, DCHUNK, BLK_ELEMS, BLK_BYTES)                                 \
+// (block, chunk) space of a row, ROWS rows share the loaded activations.
+#define INK2_MATVEC(name, DCHUNK, BLK_ELEMS, BLK_BYTES, ROWS)                                 \
 kernel void name(                                                                       \
     device const uchar *w [[buffer(0)]],                                                \
     device const float *x [[buffer(1)]],                                                \
@@ -1593,35 +1618,40 @@ kernel void name(                                                               
 {                                                                                       \
     const uint nb = in_dim / BLK_ELEMS;                                                 \
     const uint n_chunks = nb * (BLK_ELEMS / 32);                                        \
-    const uint row0 = tg * NR8;                                                         \
+    const uint row0 = tg * ROWS;                                                         \
     device const uchar *base = w + (size_t)row0 * nb * BLK_BYTES;                        \
-    float acc[NR8];                                                                     \
-    for (uint r = 0; r < NR8; ++r) acc[r] = 0.0f;                                       \
+    float acc[ROWS];                                                                     \
+    for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0f;                                       \
     for (uint ci = tid; ci < n_chunks; ci += 32) {                                      \
         uint ib = ci / (BLK_ELEMS / 32);                                                \
         uint c = ci % (BLK_ELEMS / 32);                                                 \
         float xv[32];                                                                   \
         for (uint u = 0; u < 32; ++u) xv[u] = x[ib * BLK_ELEMS + c * 32 + u];           \
-        for (uint r = 0; r < NR8; ++r) {                                                \
-            device const uchar *blk = base + ((size_t)r * nb + ib) * BLK_BYTES;         \
+        for (uint r = 0; r < ROWS; ++r) {                                                \
+            uint row = min(r, n_rows - 1 - row0);                                        \
+            device const uchar *blk = base + ((size_t)row * nb + ib) * BLK_BYTES;         \
             acc[r] += DCHUNK(blk, c, xv);                                               \
         }                                                                               \
     }                                                                                   \
-    for (uint r = 0; r < NR8; ++r) {                                                    \
+    for (uint r = 0; r < ROWS; ++r) {                                                    \
         float s = simd_sum(acc[r]);                                                     \
         if (tid == 0 && row0 + r < n_rows) y[row0 + r] = s;                             \
     }                                                                                   \
 }
 
-MATVEC_NR8(ink2_mv8_f32, dchunk_f32, 32, 128)
-MATVEC_NR8(ink2_mv8_f16, dchunk_f16, 32, 64)
-MATVEC_NR8(ink2_mv8_bf16, dchunk_bf16, 32, 64)
-MATVEC_NR8(ink2_mv8_q8_0, dchunk_q8_0, 32, 34)
-MATVEC_NR8(ink2_mv8_q4_k, dchunk_q4_k, 256, 144)
-MATVEC_NR8(ink2_mv8_q5_k, dchunk_q5_k, 256, 176)
-MATVEC_NR8(ink2_mv8_q6_k, dchunk_q6_k, 256, 210)
-MATVEC_NR8(ink2_mv8_iq3_xxs, dchunk_iq3_xxs, 256, 98)
-MATVEC_NR8(ink2_mv8_iq4_xs, dchunk_iq4_xs, 256, 136)
+INK2_MATVEC(ink2_mv8_f32, dchunk_f32, 32, 128, 8)
+INK2_MATVEC(ink2_mv8_f16, dchunk_f16, 32, 64, 8)
+INK2_MATVEC(ink2_mv8_bf16, dchunk_bf16, 32, 64, 8)
+INK2_MATVEC(ink2_mv8_q8_0, dchunk_q8_0, 32, 34, 8)
+INK2_MATVEC(ink2_mv8_q4_k, dchunk_q4_k, 256, 144, 8)
+INK2_MATVEC(ink2_mv8_q5_k, dchunk_q5_k, 256, 176, 8)
+INK2_MATVEC(ink2_mv4_q6_k, dchunk_q6_k, 256, 210, 4)
+INK2_MATVEC(ink2_mv8_iq3_xxs, dchunk_iq3_xxs, 256, 98, 8)
+INK2_MATVEC(ink2_mv8_iq4_xs, dchunk_iq4_xs, 256, 136, 8)
+
+INK2_MATVEC(ink2_mv1_f32, dchunk_f32, 32, 128, 1)
+INK2_MATVEC(ink2_mv1_f16, dchunk_f16, 32, 64, 1)
+INK2_MATVEC(ink2_mv1_bf16, dchunk_bf16, 32, 64, 1)
 
 // ===========================================================================
 // Vectorised Q6_K matvec (decode dense path).
@@ -2218,23 +2248,29 @@ static inline void ink2_attn_split_impl(
     float m = -INFINITY;
     float l = 0.0f;
     float4 acc = 0.0f;
-    for (uint p = p0; p < p1; ++p) {
-        uint row = window ? (p % cap) : p;
-        device const Cache *kh = k_cache + (size_t)row * KV_DIM + kvh * HEAD_DIM;
-        float4 kf = float4((float)kh[tid * 4 + 0], (float)kh[tid * 4 + 1],
-                           (float)kh[tid * 4 + 2], (float)kh[tid * 4 + 3]);
-        float s = simd_sum(dot(qf, kf)) * kAttnScale;
-        uint d = min(q_pos - p, (uint)EXTENT);
-        s += table[(size_t)h * (EXTENT + 1) + d];
-        float m_new = max(m, s);
-        float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
-        float pw = exp(s - m_new);
-        l = l * alpha + pw;
-        device const Cache *vh = v_cache + (size_t)row * KV_DIM + kvh * HEAD_DIM;
-        float4 vf = float4((float)vh[tid * 4 + 0], (float)vh[tid * 4 + 1],
-                           (float)vh[tid * 4 + 2], (float)vh[tid * 4 + 3]);
-        acc = acc * alpha + pw * vf;
-        m = m_new;
+    // Overlap two independent row loads and reductions, then apply the
+    // online softmax in position order. Never read past a partial span.
+    for (uint base = p0; base < p1; base += 2) {
+        float scores[2];
+        float4 values[2];
+        for (uint i = 0; i < 2; ++i) {
+            uint p = min(base + i, p1 - 1);
+            uint row = window ? p % cap : p;
+            size_t off = (size_t)row * KV_DIM + kvh * HEAD_DIM + tid * 4;
+            float4 key = float4(*(device const vec<Cache, 4> *)(k_cache + off));
+            values[i] = float4(*(device const vec<Cache, 4> *)(v_cache + off));
+            scores[i] = simd_sum(dot(qf, key)) * kAttnScale
+                      + table[h * (EXTENT + 1) + min(q_pos - p, uint(EXTENT))];
+        }
+        for (uint i = 0; i < 2; ++i) {
+            if (base + i >= p1) break;
+            float m_new = max(m, scores[i]);
+            float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+            float pw = exp(scores[i] - m_new);
+            l = l * alpha + pw;
+            acc = acc * alpha + pw * values[i];
+            m = m_new;
+        }
     }
 
     device float *dst = scratch + (size_t)(h * nwg + g) * (4 + HEAD_DIM);
@@ -2926,8 +2962,8 @@ static inline void dequant_nvfp4(device const uchar *blk, uint il, thread float4
     }
 }
 
-// Row-batched experts: NR8 output rows per threadgroup, 16 values at a time.
-// grid: (n_expert_used * ceil(rows / NR8),) for the packed expert sets.
+// Four fused gate/up pairs or eight down rows per SIMD group.
+#define GATE_ROWS 4
 #define MOE_GATE_UP_R16(name, DEQ, BLK_ELEMS, BLK_BYTES, GROUPS)                         \
 kernel void name(                                                                        \
     device const uchar *blob [[buffer(0)]],                                              \
@@ -2940,15 +2976,15 @@ kernel void name(                                                               
 {                                                                                        \
     const uint nb = N_EMBD / BLK_ELEMS;                                                  \
     const uint n_groups = nb * GROUPS;                                                   \
-    const uint row_blocks = (N_FF + NR8 - 1) / NR8;                                       \
+    const uint row_blocks = (N_FF + GATE_ROWS - 1) / GATE_ROWS;                                       \
     uint e = tg / row_blocks;                                                            \
-    uint row0 = (tg % row_blocks) * NR8;                                                 \
+    uint row0 = (tg % row_blocks) * GATE_ROWS;                                                 \
     if (row0 >= N_FF) return;                                                            \
     device const uchar *eb = blob + (size_t)ids[e] * 2 * N_FF * nb * BLK_BYTES;           \
     device const uchar *gb = eb + (size_t)row0 * nb * BLK_BYTES;                          \
     device const uchar *ub = eb + (size_t)(N_FF + row0) * nb * BLK_BYTES;                 \
-    float accg[NR8], accu[NR8];                                                          \
-    for (uint r = 0; r < NR8; ++r) { accg[r] = 0.0f; accu[r] = 0.0f; }                   \
+    float accg[GATE_ROWS], accu[GATE_ROWS];                                                          \
+    for (uint r = 0; r < GATE_ROWS; ++r) { accg[r] = 0.0f; accu[r] = 0.0f; }                   \
     for (uint ig = tid; ig < n_groups; ig += 32) {                                       \
         uint ib = ig / GROUPS, il = ig % GROUPS;                                         \
         device const float *xg = x + ib * BLK_ELEMS + il * 16;                            \
@@ -2956,7 +2992,7 @@ kernel void name(                                                               
         float4 x1 = *(device const float4 *)(xg + 4);                                    \
         float4 x2 = *(device const float4 *)(xg + 8);                                    \
         float4 x3 = *(device const float4 *)(xg + 12);                                   \
-        for (uint r = 0; r < NR8; ++r) {                                                 \
+        for (uint r = 0; r < GATE_ROWS; ++r) {                                                 \
             size_t off = ((size_t)r * nb + ib) * BLK_BYTES;                              \
             float4x4 gq, uq;                                                             \
             DEQ(gb + off, il, gq);                                                       \
@@ -2966,7 +3002,7 @@ kernel void name(                                                               
         }                                                                                \
     }                                                                                    \
     float sc = scales[ids[e]];                                                           \
-    for (uint r = 0; r < NR8; ++r) {                                                     \
+    for (uint r = 0; r < GATE_ROWS; ++r) {                                                     \
         float g = simd_sum(accg[r]);                                                     \
         float u = simd_sum(accu[r]);                                                     \
         if (tid == 0 && row0 + r < N_FF) h[(size_t)e * N_FF + row0 + r] = situ(sc * g, sc * u); \
@@ -3488,8 +3524,9 @@ MOE_GEMM_DOWN(ink2_gd16_nvfp4, dequant_nvfp4, 64, 36, 64)
 static inline uint ink2_mma_fragment(uint k, uint row, uint rows) {
     return (k / 8 * (rows / 8) + row / 8) * 64;
 }
+// Store contiguous vectors; transpose weights on fragment load.
 static inline uint ink2_mma_weight(uint k, uint row, uint rows) {
-    return ink2_mma_fragment(k, row, rows) + (k % 8) * 8 + row % 8;
+    return ink2_mma_fragment(k, row, rows) + (row % 8) * 8 + k % 8;
 }
 static inline uint ink2_mma_activation(uint k, uint row) {
     return ink2_mma_fragment(k, row, 32) + (row % 8) * 8 + k % 8;
@@ -3534,6 +3571,12 @@ kernel void name(                                                               
             mg[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);                            \
             mu[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);                            \
         }                                                                                    \
+        /* One lane gathers two float4 vectors. Resolve the route once per tile. */                 \
+        const uint local_token = tid / 4, col = (tid % 4) * 8;                                      \
+        const uint entry = (uint)bucket_ids[first + t0 + min(local_token, nt - 1)];                 \
+        const uint input_row = COMPACT ? entry / N_TOPK : entry & 0xFFFFFFu;                        \
+        device const float *input = x + (size_t)input_row * N_EMBD + col;                           \
+        const uint dst = ink2_mma_activation(col, local_token);                                     \
         for (uint kt = 0; kt < N_EMBD / 32; ++kt) {                                          \
             const uint ib = (kt * 32) / BLK_ELEMS;                                           \
             const uint il0 = ((kt * 32) % BLK_ELEMS) / 16;                                   \
@@ -3546,28 +3589,18 @@ kernel void name(                                                               
                 float4x4 reg;                                                                \
                 DEQ(rowp + (size_t)ib * BLK_BYTES, il0 + g, reg);                            \
                 for (uint q = 0; q < 4; ++q) {                                               \
-                    wt[hu][ink2_mma_weight(g * 16 + q * 4 + 0, r, MOE_GU_BR)] = (TILE)reg[q][0];                         \
-                    wt[hu][ink2_mma_weight(g * 16 + q * 4 + 1, r, MOE_GU_BR)] = (TILE)reg[q][1];                         \
-                    wt[hu][ink2_mma_weight(g * 16 + q * 4 + 2, r, MOE_GU_BR)] = (TILE)reg[q][2];                         \
-                    wt[hu][ink2_mma_weight(g * 16 + q * 4 + 3, r, MOE_GU_BR)] = (TILE)reg[q][3];                         \
+                    *(threadgroup TILE##4 *)(wt[hu] + ink2_mma_weight(g * 16 + q * 4, r, MOE_GU_BR)) = TILE##4(reg[q]); \
                 }                                                                            \
             }                                                                                \
-            for (uint i = tid; i < MOE_MT * 32; i += 128) {                                  \
-                uint tt = i / 32, kk = i % 32;                                               \
-                float v = 0.0f;                                                              \
-                if (tt < nt) {                                                               \
-                    uint entry = (uint)bucket_ids[first + t0 + tt];                             \
-                    uint tok = COMPACT ? entry / N_TOPK : entry & 0xFFFFFFu;             \
-                    v = x[(size_t)tok * N_EMBD + kt * 32 + kk];                              \
-                }                                                                            \
-                xt[ink2_mma_activation(kk, tt)] = (TILE)v;                                                        \
-            }                                                                                \
+            device const float4 *src = (device const float4 *)(input + kt * 32);                    \
+            *(threadgroup TILE##4 *)(xt + dst) = TILE##4(src[0]);                                   \
+            *(threadgroup TILE##4 *)(xt + dst + 4) = TILE##4(src[1]);                               \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
-            for (uint kk = 0; kk < 4; ++kk) {                                                \
+            if (tf) for (uint kk = 0; kk < 4; ++kk) {                                                \
                 simdgroup_matrix<TILE, 8> mr[2][2], mt[2];       /* [hu][row frag] */                \
                 for (uint i = 0; i < 2; ++i) {                                               \
-                    simdgroup_load(mr[0][i], wt[0] + ink2_mma_fragment(kk * 8, rq * 16 + i * 8, MOE_GU_BR), 8);    \
-                    simdgroup_load(mr[1][i], wt[1] + ink2_mma_fragment(kk * 8, rq * 16 + i * 8, MOE_GU_BR), 8);    \
+                    simdgroup_load(mr[0][i], wt[0] + ink2_mma_fragment(kk * 8, rq * 16 + i * 8, MOE_GU_BR), 8, 0, true);    \
+                    simdgroup_load(mr[1][i], wt[1] + ink2_mma_fragment(kk * 8, rq * 16 + i * 8, MOE_GU_BR), 8, 0, true);    \
                 }                                                                            \
                 for (uint i = 0; i < 2; ++i)                                                 \
                     simdgroup_load(mt[i], xt + ink2_mma_activation(kk * 8, tq * 16 + i * 8), 8);                 \
@@ -3629,6 +3662,12 @@ kernel void name(                                                               
         const uint tf = nt > tq * 16 ? min(2u, (nt - tq * 16 + 7) / 8) : 0;                   \
         simdgroup_float8x8 mc[8];                                                            \
         for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);   \
+        /* One lane gathers two float4 vectors. Resolve the route once per tile. */                 \
+        const uint local_token = tid / 4, col = (tid % 4) * 8;                                      \
+        const uint entry = (uint)bucket_ids[first + t0 + min(local_token, nt - 1)];                 \
+        const uint input_row = COMPACT ? entry : (entry & 0xFFFFFFu) * N_TOPK + (entry >> 24);      \
+        device const float *input = h + (size_t)input_row * N_FF + col;                             \
+        const uint dst = ink2_mma_activation(col, local_token);                                     \
         for (uint kt = 0; kt < N_FF / 32; ++kt) {                                            \
             const uint ib = (kt * 32) / BLK_ELEMS;                                           \
             const uint il0 = ((kt * 32) % BLK_ELEMS) / 16;                                   \
@@ -3638,28 +3677,17 @@ kernel void name(                                                               
                 float4x4 reg;                                                                \
                 DEQ(rowp + (size_t)ib * BLK_BYTES, il0 + g, reg);                            \
                 for (uint q = 0; q < 4; ++q) {                                               \
-                    wt[ink2_mma_weight(g * 16 + q * 4 + 0, r, MOE_DN_BR)] = (TILE)reg[q][0];                             \
-                    wt[ink2_mma_weight(g * 16 + q * 4 + 1, r, MOE_DN_BR)] = (TILE)reg[q][1];                             \
-                    wt[ink2_mma_weight(g * 16 + q * 4 + 2, r, MOE_DN_BR)] = (TILE)reg[q][2];                             \
-                    wt[ink2_mma_weight(g * 16 + q * 4 + 3, r, MOE_DN_BR)] = (TILE)reg[q][3];                             \
+                    *(threadgroup TILE##4 *)(wt + ink2_mma_weight(g * 16 + q * 4, r, MOE_DN_BR)) = TILE##4(reg[q]); \
                 }                                                                            \
             }                                                                                \
-            for (uint i = tid; i < MOE_MT * 32; i += 128) {                                  \
-                uint tt = i / 32, kk = i % 32;                                               \
-                float v = 0.0f;                                                              \
-                if (tt < nt) {                                                               \
-                    uint packed = (uint)bucket_ids[first + t0 + tt];                      \
-                    uint tok = COMPACT ? packed / N_TOPK : packed & 0xFFFFFFu;                 \
-                uint slot = COMPACT ? packed % N_TOPK : packed >> 24;                      \
-                    v = h[((size_t)tok * N_TOPK + slot) * N_FF + kt * 32 + kk];              \
-                }                                                                            \
-                xt[ink2_mma_activation(kk, tt)] = (TILE)v;                                                        \
-            }                                                                                \
+            device const float4 *src = (device const float4 *)(input + kt * 32);                    \
+            *(threadgroup TILE##4 *)(xt + dst) = TILE##4(src[0]);                                   \
+            *(threadgroup TILE##4 *)(xt + dst + 4) = TILE##4(src[1]);                               \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
-            for (uint kk = 0; kk < 4; ++kk) {                                                \
+            if (tf) for (uint kk = 0; kk < 4; ++kk) {                                                \
                 simdgroup_matrix<TILE, 8> mr[4], mt[2];                                              \
                 for (uint i = 0; i < 4; ++i)                                                 \
-                    simdgroup_load(mr[i], wt + ink2_mma_fragment(kk * 8, rq * 32 + i * 8, MOE_DN_BR), 8);          \
+                    simdgroup_load(mr[i], wt + ink2_mma_fragment(kk * 8, rq * 32 + i * 8, MOE_DN_BR), 8, 0, true);          \
                 for (uint i = 0; i < 2; ++i)                                                 \
                     simdgroup_load(mt[i], xt + ink2_mma_activation(kk * 8, tq * 16 + i * 8), 8);                 \
                 for (uint i = 0; i < 8; ++i) {                                               \
@@ -3928,16 +3956,17 @@ kernel void name(                                                               
             DEQ32(w + (size_t)row * nb * BLK_BYTES + (size_t)(cb0 / cpb) * BLK_BYTES, cb0 % cpb, vals); \
             for (uint u = 0; u < 32; ++u) wt[ink2_mma_weight(u, i, MMA_BR)] = (TILE)vals[u];                       \
         }                                                                                 \
-        for (uint i = tid; i < MMA_BT * MMA_BK; i += 128) {                               \
-            uint tt = i / MMA_BK, kk = i % MMA_BK;                                        \
-            uint tok = t0 + tt;                                                           \
-            xt[ink2_mma_activation(kk, tt)] = (TILE)(tok < n_tok ? x[(size_t)tok * K + kt * MMA_BK + kk] : 0.0f); \
-        }                                                                                 \
+        const uint tt = tid / 4, kk0 = (tid % 4) * 8;                                               \
+        const uint tok = min(t0 + tt, n_tok - 1);                                                   \
+        device const float4 *src = (device const float4 *)(x + (size_t)tok * K + kt * MMA_BK + kk0);\
+        const uint dst = ink2_mma_activation(kk0, tt);                                              \
+        *(threadgroup TILE##4 *)(xt + dst) = TILE##4(src[0]);                                       \
+        *(threadgroup TILE##4 *)(xt + dst + 4) = TILE##4(src[1]);                                   \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                  \
         for (uint kk = 0; kk < MMA_BK / 8; ++kk) {                                        \
             simdgroup_matrix<TILE, 8> mr[4], mt[2];   /* 32 weight rows, 16 tokens */            \
             for (uint i = 0; i < 4; ++i)                                                  \
-                simdgroup_load(mr[i], wt + ink2_mma_fragment(kk * 8, rq * 32 + i * 8, MMA_BR), 8);              \
+                simdgroup_load(mr[i], wt + ink2_mma_fragment(kk * 8, rq * 32 + i * 8, MMA_BR), 8, 0, true);              \
             for (uint i = 0; i < 2; ++i)                                                  \
                 simdgroup_load(mt[i], xt + ink2_mma_activation(kk * 8, tq * 16 + i * 8), 8);              \
             /* only the token fragments this tile actually has: a short chunk      \

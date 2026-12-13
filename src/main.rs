@@ -414,12 +414,11 @@ fn main() {
             .map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect())
             .unwrap_or_else(|| vec![32, 160, 400, 1024]);
 
+        let t_load = std::time::Instant::now();
         let mut model = inkling2::Inkling2GpuModel::load(&model_dir, ctx_len)
             .unwrap_or_else(|e| panic!("inkling2 load failed: {e}"));
-        let t_load = std::time::Instant::now();
         let filler = "The quick brown fox jumps over the lazy dog. ";
-        println!("load: {:.2}s", 0.0);
-        let _ = t_load;
+        println!("load: {:.2}s", t_load.elapsed().as_secs_f64());
         println!("{:>8} {:>10} {:>10} {:>10} {:>10}", "prompt", "pp tok/s", "pp ms/tok", "tg tok/s", "tg ms/tok");
         for &want in &cases {
             // build a prompt of roughly `want` tokens from a fixed filler
@@ -431,7 +430,6 @@ fn main() {
             let ids: Vec<u32> = model.tok.encode(text.as_str(), false).unwrap().get_ids().iter().map(|&i| i as u32).collect();
             if ids.len() + gen > ctx_len { continue; }
 
-            model.reset_state();
             // warm-up pass on a short prefix so kernel pipelines are compiled
             let warm: Vec<u32> = ids.iter().copied().take(8).collect();
             model.reset_state();
@@ -485,6 +483,11 @@ fn main() {
             content: prompt.clone(),
         }];
         let ids = inkling2::encode_chat(&model.tok, &msgs, inkling2::ThinkingEffort::High);
+        if ids.len() > ctx_len {
+            eprintln!("Inkling prompt needs {} tokens, exceeding --ctx {ctx_len}", ids.len());
+            std::process::exit(1);
+        }
+        let n_new = n_new.min(ctx_len - ids.len());
         println!("prompt tokens ({}): {:?}", ids.len(), ids);
         let t1 = Instant::now();
         let mut next = inkling2::forward::prefill_prompt(&mut model, &ids);

@@ -327,18 +327,22 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     // the LM head storage must equal the IQ4_XS rows it was converted from
     {
         println!("  output format: {} rows {} in_dim {}", ggml_type_name(m.output.ty), m.output.rows, m.output.in_dim);
-        let got: Vec<f32> = unsafe { std::slice::from_raw_parts(m.output.buf.contents() as *const u16, 8) }
-            .iter().map(|&h| crate::gpu::f16_to_f32(h)).collect();
-        let head_raw = m.gguf.tensor_raw("output.weight").to_vec();
-        let row = iq4xs_row(&head_raw, 0, N_EMBD);
-        println!("  output row0[0..8] ours {:?}", &got[..6]);
-        println!("  output row0[0..8] iq4_xs {:?}", &row[..6]);
+        let got = unsafe {
+            std::slice::from_raw_parts(m.output.buf.contents().cast::<u16>(), m.output.rows * N_EMBD)
+        };
+        let raw = m.gguf.tensor_raw("output.weight");
+        let exact = [0, 1, 4095, m.output.rows / 2, m.output.rows - 1].into_iter().all(|r| {
+            iq4xs_row(raw, r, N_EMBD).into_iter().map(crate::gpu::f32_to_f16)
+                .eq(got[r * N_EMBD..(r + 1) * N_EMBD].iter().copied())
+        });
+        println!("  Metal head expansion vs CPU half bits: {}", pass(exact));
+        all_ok &= exact;
     }
 
     // lm head rows for a known input vector
     let x = lcg_vec(N_EMBD, 555);
     write_f32(&m.scratch.final_normed, &x);
-    let head_raw = m.gguf.tensor_raw("output.weight").to_vec();
+    let head_raw = m.gguf.tensor_raw("output.weight");
     let vocab = 4096usize; // first rows only (CPU reference is slow)
     let cb = metal.queue.new_command_buffer();
     let enc = metal.new_encoder(cb);
@@ -351,7 +355,7 @@ pub fn check_embed_and_head(m: &mut Inkling2GpuModel) -> bool {
     let mut max_abs = 0.0f32;
     let mut max_rel = 0.0f32;
     for r in [0usize, 1, 32269 % vocab, vocab - 1, 2000 % vocab, 777] {
-        let row = iq4xs_row(&head_raw, r, N_EMBD);
+        let row = iq4xs_row(head_raw, r, N_EMBD);
         let dot: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
         let expect = m.cfg.final_logit_softcapping * (dot / m.cfg.final_logit_softcapping).tanh();
         max_abs = max_abs.max((got[r] - expect).abs());
@@ -860,7 +864,7 @@ fn check_batched_decode_handoff(m: &mut Inkling2GpuModel) -> bool {
     println!("[C2] batched prefill tails and decode handoff");
     let saved_chunk = m.chunk;
     let tokens: Vec<_> = m.tok.encode("The quick brown fox jumps over the lazy dog. ".repeat(16), false)
-        .unwrap().get_ids()[..super::forward::CHUNK + 2].to_vec();
+        .unwrap().get_ids()[..130].to_vec();
     let slots = [true, false].map(|full| {
         (0..m.cfg.n_slots).find(|&s| m.cfg.slot_pass[s] > 0 && m.cfg.slot_full_attn[s] == full).unwrap()
     });
@@ -885,8 +889,8 @@ fn check_batched_decode_handoff(m: &mut Inkling2GpuModel) -> bool {
         (next, logits, history, read_f32(&m.scratch.logits, m.cfg.vocab_unpadded), routes)
     };
     let reference = run(m, 1);
-    let batched = run(m, super::forward::CHUNK);
-    let split = run(m, super::forward::CHUNK / 2);
+    let batched = run(m, 128);
+    let split = run(m, 64);
     m.chunk = saved_chunk;
     let max_diff = |a: &[f32], b: &[f32]| {
         a.iter().zip(b).map(|(a, b)| {

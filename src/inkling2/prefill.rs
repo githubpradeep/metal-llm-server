@@ -21,6 +21,7 @@ pub(super) struct Pipelines {
     conv: ComputePipelineState,
     clip: ComputePipelineState,
     attention: ComputePipelineState,
+    gqa: ComputePipelineState,
     pub(super) attention_split: ComputePipelineState,
     commit_kv: ComputePipelineState,
     residual: ComputePipelineState,
@@ -40,6 +41,7 @@ impl Pipelines {
             conv: get("ink2_prefill_conv"),
             clip: get("ink2_prefill_clip"),
             attention: get("ink2_prefill_attn"),
+            gqa: get("ink2_prefill_gqa"),
             attention_split: get("ink2_attn_split_f32"),
             commit_kv: get("ink2_prefill_commit_kv"),
             residual: get("ink2_prefill_residual"),
@@ -299,10 +301,10 @@ pub(super) fn check_ring(m: &Inkling2GpuModel) -> bool {
     let enc = metal.new_encoder(cb);
     dispatch(
         enc,
-        &p.attention,
+        &p.gqa,
         &[&q, &old_k, &old_v, &new_k, &new_v, &table, &out],
         &[pos, cap, cap],
-        (24, tokens),
+        (8, tokens),
         32,
     );
     dispatch(
@@ -550,7 +552,7 @@ pub(super) fn layer(
     );
     dispatch(
         enc,
-        &p.attention,
+        &p.gqa,
         &[
             &sc.qc,
             &kv.k,
@@ -561,7 +563,7 @@ pub(super) fn layer(
             &s.attn,
         ],
         &[pos, kv.cap, kv.window],
-        (24, n_rows),
+        (8, n_rows),
         32,
     );
     dispatch(

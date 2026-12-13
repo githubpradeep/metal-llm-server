@@ -334,8 +334,11 @@ Any OpenAI-compatible client works if you set `base_url=http://127.0.0.1:8080/v1
 
 ### Inkling 2 Mini
 
-It has its own thin serial server (one request at a time; the Gemini-style
-Gemma path's KV pool and batching do not apply):
+The OpenAI-compatible server accepts `POST /v1/chat/completions` with JSON or
+SSE responses. A single GPU worker processes up to 16 queued requests in order.
+If a request repeats or extends the last prompt, the worker restores the prompt
+state and processes only the suffix. Non-streaming responses report
+`usage.prompt_tokens_details.cached_tokens`.
 
 ```bash
 ./target/release/llama-sinks \
@@ -351,7 +354,38 @@ against llama.cpp for this GGUF:
 ```bash
 ./target/release/llama-sinks --inkling2-gen  <gguf> -p "…" -n 64
 ./target/release/llama-sinks --inkling2-test <gguf> -n 32
+./target/release/llama-sinks --inkling2-bench <gguf> --ctx 2048 --lens 160,376 -n 32
 ```
+
+#### Inkling function calling
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "inkling-2-mini",
+    "messages": [{"role":"user","content":"What is the current weather in Paris?"}],
+    "tools": [{"type":"function","function":{
+      "name":"get_weather","description":"Get current weather for a city",
+      "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+    }}],
+    "tool_choice":"required",
+    "parallel_tool_calls":false
+  }'
+```
+
+When `finish_reason` is `tool_calls`, append the returned assistant message
+to `messages`. For each entry in `message.tool_calls`, parse
+`function.arguments` as JSON, run the function in your client, and append
+`{"role":"tool","tool_call_id":"<returned id>","content":"<result>"}`.
+Send the updated conversation with the same `tools` and `tool_choice:"auto"`
+so the model can answer. The server does not execute functions.
+
+Supported choices: `"auto"` (default), `"none"`, `"required"`, or
+`{"type":"function","function":{"name":"get_weather"}}`. Multiple calls are
+allowed by default. With `stream:true`, each completed invocation arrives in
+an indexed `delta.tool_calls` entry. Run `python3 tools/ink2_tool_check.py`
+for a working round trip against the local server.
 
 ---
 
@@ -431,13 +465,10 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
 - Context quality past the model’s trained window may drop even if
   `LLAMA_CTX_SIZE` allows larger KV.
 - Decode tok/s falls as context grows; short-context benches overstate long chat.
-- **Inkling 2 Mini**: one GGUF flavour (UD-IQ2_XXS) and a serial serve path.
-  On an M1 Pro it decodes at ~11 tok/s and prefills at ~10.5 tok/s against
-  llama.cpp's ~14 / ~33 on the same GGUF. Prefill is batched (8 tokens per
-  chunk), but the routed experts are instruction-bound rather than
-  bandwidth-bound, so batching alone only buys ~9%; closing the rest needs a
-  grouped expert GEMM. Correctness is checked by `--inkling2-test`; the
-  measured comparison against llama.cpp and the plan to close it live in
+- **Inkling 2 Mini**: one GGUF flavour (UD-IQ2_XXS), greedy generation, one
+  active sequence. The default uses batched Metal prefill (`INK2_CHUNK=512`)
+  with FP32 KV. Use `INK2_BATCH_PREFILL=0` for the lower-memory FP16 KV path.
+  Correctness is checked by `--inkling2-test`; see
   [`docs/12_inkling2_parity_plan.md`](docs/12_inkling2_parity_plan.md).
 
 ---

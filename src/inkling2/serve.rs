@@ -1,10 +1,7 @@
-//! Thin serial OpenAI-compatible serve path for Inkling 2 Mini (mirrors the
-//! dsv4 serve). One request at a time; the model state is reset + prefilled
-//! for each request, which keeps single-turn chat correct while the engine
-//! has no per-request KV pool yet.
+//! OpenAI-compatible Inkling server. One GPU worker owns the recurrent state.
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -17,27 +14,25 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::inkling2::forward;
-use crate::inkling2::{
-    encode_chat, is_stop_token, is_structural_token, special, ChatMessage, Inkling2GpuModel,
-    ThinkingEffort,
+use super::{
+    forward, is_stop_token, is_structural_token, special, tools, Inkling2GpuModel, ThinkingEffort,
 };
+use crate::server::{Tool, ToolCall};
 
 #[derive(Clone)]
 struct AppState {
-    model: Arc<Mutex<Inkling2GpuModel>>,
+    jobs: mpsc::Sender<Job>,
+    tok: Arc<tokenizers::Tokenizer>,
+    ctx_len: usize,
     model_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ReqMessage {
-    role: String,
-    content: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ChatRequest {
-    messages: Vec<ReqMessage>,
+    messages: Vec<tools::Message>,
+    tools: Option<Vec<Tool>>,
+    tool_choice: Option<serde_json::Value>,
+    parallel_tool_calls: Option<bool>,
     #[serde(default = "default_max")]
     max_tokens: usize,
     #[serde(default)]
@@ -82,8 +77,10 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
 #[derive(Serialize)]
 struct ChoiceMessage {
     role: &'static str,
-    content: String,
+    content: Option<String>,
     reasoning_content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +95,7 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+    prompt_tokens_details: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -114,31 +112,172 @@ struct ChatResponse {
 #[derive(Clone, Copy, PartialEq)]
 enum Routing {
     None,
+    Header,
+    Call(bool),
     Thinking,
     Text,
 }
 
-struct GenPiece {
-    text: String,
-    routing: Routing,
-    done: bool,
-    /// number of model tokens produced so far (set on the final piece)
-    tokens: usize,
+enum GenPiece {
+    Text(Routing, String),
+    Call(usize, ToolCall),
+    Error(&'static str),
+    Done {
+        tokens: usize,
+        cached: usize,
+        reason: &'static str,
+    },
+}
+
+struct Job {
+    prompt: Vec<u32>,
+    policy: tools::Policy,
+    max_tokens: usize,
+    tx: mpsc::Sender<GenPiece>,
+}
+
+// Checkpoint at the prompt boundary. Full-attention rows are append-only.
+// Save the convolution history and only the SWA rows generation can evict.
+struct Prefix {
+    tokens: Vec<u32>,
+    next: u32,
+    saved: Vec<(metal::Buffer, usize, Vec<u8>)>,
+}
+
+impl Prefix {
+    fn capture(m: &Inkling2GpuModel, tokens: Vec<u32>, next: u32, steps: usize) -> Self {
+        let mut saved = Vec::new();
+        let mut save = |buf: &metal::Buffer, offset: usize, len: usize| {
+            if len == 0 {
+                return;
+            }
+            assert!(offset + len <= buf.length() as usize);
+            // All model buffers here are shared and the forward pass has completed.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buf.contents().cast::<u8>().add(offset), len) };
+            saved.push((buf.clone(), offset, bytes.to_vec()));
+        };
+        for buf in &m.conv_state {
+            save(buf, 0, buf.length() as usize);
+        }
+        let pos = tokens.len();
+        for kv in m.kv.iter().filter(|kv| kv.window != 0) {
+            let cap = kv.cap as usize;
+            let stride = kv.k.length() as usize / cap;
+            let live = pos.min(kv.window as usize);
+            // Generation first fills the gap between the write cursor and
+            // the oldest live row. Only the remaining writes need undoing.
+            let count = steps.saturating_sub(cap - live).min(live);
+            let start = (pos - live) % cap;
+            let first = count.min(cap - start);
+            for buf in [&kv.k, &kv.v] {
+                save(buf, start * stride, first * stride);
+                save(buf, 0, (count - first) * stride);
+            }
+        }
+        Self {
+            tokens,
+            next,
+            saved,
+        }
+    }
+
+    fn restore(self, m: &mut Inkling2GpuModel) {
+        for (buf, offset, bytes) in self.saved {
+            // The worker exclusively owns these buffers; no GPU work is in flight.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().cast::<u8>().add(offset),
+                    bytes.len(),
+                );
+            }
+        }
+        m.pos = self.tokens.len() as u32;
+    }
 }
 
 fn run_generation(
     m: &mut Inkling2GpuModel,
-    prompt: Vec<u32>,
-    max_tokens: usize,
-    tx: mpsc::Sender<GenPiece>,
+    prefix: &mut Option<Prefix>,
+    Job {
+        prompt,
+        policy,
+        max_tokens,
+        tx,
+    }: Job,
 ) {
-    m.reset_state();
-    let mut next = forward::prefill_prompt(m, &prompt);
-    let tok = m.tok.clone();
+    if tx.is_closed() {
+        return;
+    }
+    let (cached, mut next) = match prefix.take() {
+        Some(prev) if prompt.starts_with(&prev.tokens) => {
+            let hit = (prev.tokens.len(), prev.next);
+            prev.restore(m);
+            hit
+        }
+        _ => {
+            m.reset_state();
+            (0, 0)
+        }
+    };
+    for chunk in prompt[cached..].chunks(m.chunk) {
+        if tx.is_closed() {
+            return;
+        }
+        next = forward::forward_chunk(m, chunk, m.pos as usize + chunk.len() == prompt.len());
+    }
+    *prefix = Some(Prefix::capture(m, prompt, next, max_tokens - 1));
 
     let mut routing = Routing::None;
+    let mut headers = policy.headers(&m.tok);
+    let mut header = Vec::new();
+    let mut body = Vec::new();
+    let mut calls = 0;
     let mut emitted = 0usize;
-    while emitted < max_tokens {
+    while emitted < max_tokens && !tx.is_closed() {
+        if !headers.is_empty() {
+            next = headers[0][emitted];
+            if headers.iter().any(|h| h[emitted] != next) {
+                // The first token is always MESSAGE_MODEL. At a branch the
+                // preceding forward_token has completed and logits are live.
+                let logits = unsafe {
+                    std::slice::from_raw_parts(
+                        m.scratch.logits.contents().cast::<f32>(),
+                        m.cfg.vocab_unpadded,
+                    )
+                };
+                for h in &headers {
+                    let id = h[emitted];
+                    if logits[id as usize] > logits[next as usize] {
+                        next = id;
+                    }
+                }
+            }
+            headers.retain(|h| h[emitted] == next && h.len() > emitted + 1);
+        }
+        if let Routing::Call(text) = routing {
+            if next == special::END_MESSAGE || is_stop_token(next) {
+                let name = m.tok.decode(&header, false).unwrap_or_default();
+                let payload = m.tok.decode(&body, false).unwrap_or_default();
+                let call = match policy.parse(&name, &payload, text) {
+                    Ok(call) => call,
+                    Err(err) => {
+                        let _ = tx.blocking_send(GenPiece::Error(err));
+                        return;
+                    }
+                };
+                if tx.blocking_send(GenPiece::Call(calls, call)).is_err() {
+                    return;
+                }
+                calls += 1;
+                routing = Routing::None;
+                if !policy.parallel {
+                    emitted += usize::from(next == special::END_MESSAGE);
+                    break;
+                }
+            }
+        }
         if is_stop_token(next) {
             break;
         }
@@ -147,72 +286,92 @@ fn run_generation(
         // <|end_message|>, ...). They route the stream but are never text.
         if is_structural_token(next) {
             match next {
+                special::MESSAGE_MODEL => {
+                    header.clear();
+                    routing = Routing::Header;
+                }
                 special::CONTENT_THINKING => routing = Routing::Thinking,
-                special::CONTENT_TEXT
-                | special::CONTENT_XML
-                | special::CONTENT_INVOKE_TOOL_JSON
-                | special::CONTENT_INVOKE_TOOL_TEXT => routing = Routing::Text,
+                special::CONTENT_TEXT | special::CONTENT_XML => routing = Routing::Text,
+                special::CONTENT_INVOKE_TOOL_JSON | special::CONTENT_INVOKE_TOOL_TEXT => {
+                    body.clear();
+                    routing = Routing::Call(next == special::CONTENT_INVOKE_TOOL_TEXT);
+                }
                 special::END_MESSAGE => routing = Routing::None,
                 _ => {}
             }
-            emitted += 1;
-            next = forward::forward_token(m, next, true);
-            continue;
-        }
-        let piece = tok.decode(&[next as u32], false).unwrap_or_default();
-        if !piece.is_empty() {
-            let _ = tx.blocking_send(GenPiece {
-                text: piece,
-                routing,
-                done: false,
-                tokens: 0,
-            });
+        } else if routing == Routing::Header {
+            header.push(next);
+        } else if matches!(routing, Routing::Call(_)) {
+            body.push(next);
+        } else {
+            let piece = m.tok.decode(&[next], false).unwrap_or_default();
+            if !piece.is_empty() && tx.blocking_send(GenPiece::Text(routing, piece)).is_err() {
+                return;
+            }
         }
         emitted += 1;
-        next = forward::forward_token(m, next, true);
+        if emitted < max_tokens {
+            next = forward::forward_token(m, next, true);
+        }
     }
-    let _ = tx.blocking_send(GenPiece {
-        text: String::new(),
-        routing,
-        done: true,
+    let reason = if calls > 0 {
+        "tool_calls"
+    } else if emitted == max_tokens {
+        "length"
+    } else {
+        "stop"
+    };
+    let _ = tx.blocking_send(GenPiece::Done {
+        reason,
         tokens: emitted,
+        cached,
     });
 }
 
-async fn chat_completions(
-    State(st): State<AppState>,
-    Json(req): Json<ChatRequest>,
-) -> Response {
+async fn chat_completions(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Response {
     let effort = req
         .reasoning_effort
         .as_deref()
         .and_then(ThinkingEffort::from_str)
         .unwrap_or(ThinkingEffort::High);
 
-    let (model_id, prompt, n_prompt) = {
-        let m = st.model.lock().unwrap();
-        let msgs: Vec<ChatMessage> = req
-            .messages
-            .iter()
-            .map(|c| ChatMessage {
-                role: c.role.clone(),
-                content: c.content.clone().unwrap_or_default(),
-            })
-            .collect();
-        let prompt = encode_chat(&m.tok, &msgs, effort);
-        let n = prompt.len() as u32;
-        (st.model_id.clone(), prompt, n)
+    let (prompt, policy) = match tools::prompt(
+        &st.tok,
+        &req.messages,
+        effort,
+        req.tools.as_deref().unwrap_or_default(),
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls.unwrap_or(true),
+    ) {
+        Ok(value) => value,
+        Err(message) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"invalid_request_error","message":message}})),
+            )
+                .into_response()
+        }
     };
+    let model_id = st.model_id;
+    let n_prompt = prompt.len() as u32;
 
     let (tx, rx) = mpsc::channel::<GenPiece>(64);
-    let model = st.model.clone();
-    let max_tokens = req.max_tokens;
-    let gen_prompt = prompt.clone();
-
-    let handle = tokio::task::spawn_blocking(move || {
-        let mut m = model.lock().unwrap();
-        run_generation(&mut m, gen_prompt, max_tokens, tx);
-    });
+    if prompt.len() >= st.ctx_len || req.max_tokens == 0 {
+        return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Prompt must fit context and max_tokens must be positive"}}))).into_response();
+    }
+    let max_tokens = req.max_tokens.min(st.ctx_len - prompt.len());
+    if st
+        .jobs
+        .try_send(Job {
+            prompt,
+            policy,
+            max_tokens,
+            tx,
+        })
+        .is_err()
+    {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -223,19 +382,30 @@ async fn chat_completions(
         // non-stream: collect all pieces
         let mut content = String::new();
         let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
         let mut stream = ReceiverStream::new(rx);
-        let mut n_out = 0u32;
-        while let Some(p) = stream.next().await {
-            if p.done {
-                n_out = p.tokens as u32;
-                break;
+        let (n_out, cached, finish_reason) = loop {
+            let Some(p) = stream.next().await else {
+                return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            match p {
+                GenPiece::Done {
+                    tokens,
+                    cached,
+                    reason,
+                } => break (tokens as u32, cached, reason),
+                GenPiece::Text(Routing::Thinking, text) => reasoning.push_str(&text),
+                GenPiece::Text(_, text) => content.push_str(&text),
+                GenPiece::Call(_, call) => tool_calls.push(call),
+                GenPiece::Error(message) => {
+                    return (
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({"error":{"type":"tool_call_error","message":message}})),
+                    )
+                        .into_response()
+                }
             }
-            match p.routing {
-                Routing::Thinking => reasoning.push_str(&p.text),
-                _ => content.push_str(&p.text),
-            }
-        }
-        let _ = handle.await;
+        };
         Json(ChatResponse {
             id: format!("chatcmpl-inkling2-{}", created),
             object: "chat.completion",
@@ -245,42 +415,43 @@ async fn chat_completions(
                 index: 0,
                 message: ChoiceMessage {
                     role: "assistant",
-                    content,
+                    content: (!content.is_empty() || tool_calls.is_empty()).then_some(content),
+                    tool_calls,
                     reasoning_content: reasoning,
                 },
-                finish_reason: "stop",
+                finish_reason,
             }],
             usage: Usage {
                 prompt_tokens: n_prompt,
                 completion_tokens: n_out,
                 total_tokens: n_prompt + n_out,
+                prompt_tokens_details: json!({"cached_tokens":cached}),
             },
         })
         .into_response()
     } else {
         // stream: SSE chunks
-        let (delta_tx, delta_rx) = mpsc::channel::<String>(64);
-        let rt_tx = delta_tx.clone();
-        tokio::spawn(async move {
-            let mut stream = ReceiverStream::new(rx);
-            while let Some(p) = stream.next().await {
-                if p.done {
-                    break;
-                }
-                let field = match p.routing {
-                    Routing::Thinking => "reasoning_content",
-                    _ => "content",
+        let body = ReceiverStream::new(rx)
+            .map(move |p| -> Result<Event, Infallible> {
+                let (delta, reason) = match p {
+                    GenPiece::Text(Routing::Thinking, text) => {
+                        (json!({"reasoning_content":text}), None)
+                    }
+                    GenPiece::Text(_, text) => (json!({"content":text}), None),
+                    GenPiece::Call(index, call) => (
+                        json!({"tool_calls":[{
+                            "index":index, "id":call.id, "type":"function", "function":call.function
+                        }]}),
+                        None,
+                    ),
+                    GenPiece::Done { reason, .. } => (json!({}), Some(reason)),
+                    GenPiece::Error(message) => {
+                        return Ok(Event::default().data(
+                            json!({"error":{"type":"tool_call_error","message":message}})
+                                .to_string(),
+                        ))
+                    }
                 };
-                let payload = serde_json::json!({field: p.text});
-                let _ = rt_tx.send(payload.to_string()).await;
-            }
-            let _ = rt_tx.send("__DONE__".to_string()).await;
-        });
-        let stream = ReceiverStream::new(delta_rx);
-        let body = stream.map(move |item: String| -> Result<Event, Infallible> {
-            if item == "__DONE__" {
-                Ok(Event::default().data("[DONE]"))
-            } else {
                 let chunk = json!({
                     "id": format!("chatcmpl-inkling2-{}", created),
                     "object": "chat.completion.chunk",
@@ -288,13 +459,15 @@ async fn chat_completions(
                     "model": model_id,
                     "choices": [{
                         "index": 0,
-                        "delta": serde_json::from_str::<serde_json::Value>(&item).unwrap_or_default(),
-                        "finish_reason": null
+                        "delta": delta,
+                        "finish_reason": reason
                     }]
                 });
                 Ok(Event::default().data(chunk.to_string()))
-            }
-        });
+            })
+            .chain(futures::stream::once(async {
+                Ok(Event::default().data("[DONE]"))
+            }));
         Sse::new(body)
             .keep_alive(KeepAlive::default())
             .into_response()
@@ -302,9 +475,19 @@ async fn chat_completions(
 }
 
 pub async fn run_inkling2_server(path: &str, port: u16, ctx_len: usize) -> Result<(), String> {
-    let model = Arc::new(Mutex::new(Inkling2GpuModel::load(path, ctx_len)?));
+    let mut model = Inkling2GpuModel::load(path, ctx_len)?;
+    let tok = Arc::new(model.tok.clone());
+    let (jobs, mut rx) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        let mut prefix = None;
+        while let Some(job) = rx.blocking_recv() {
+            run_generation(&mut model, &mut prefix, job);
+        }
+    });
     let state = AppState {
-        model,
+        jobs,
+        tok,
+        ctx_len,
         model_id: "inkling-2-mini".to_string(),
     };
     let app = Router::new()
@@ -317,7 +500,5 @@ pub async fn run_inkling2_server(path: &str, port: u16, ctx_len: usize) -> Resul
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("inkling2 serve on http://{addr}");
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| e.to_string())
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
