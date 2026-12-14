@@ -1109,3 +1109,19 @@ stopped at EOS after 80 tokens: **70/70 accepted (100%)**, zero rejects,
 greedy match, **23.30 vs 17.93 plain steps/s (1.299x)**. DFlash 2 remains
 opt-in. Draft execution is now the performance bottleneck; correctness no
 longer is.
+
+### E43. DFlash 2 wired into the OpenAI server (2026-12-14)
+
+`--inkling2-serve` now accepts `--dflash2 PATH` and `--draft-len 1..7`
+(default 7). The worker uses the same propose -> target verify -> accepted
+prefix journal commit as LoopSpec, then feeds accepted and corrected tokens
+through the existing text/tool/SSE router in order. Forced tool headers use
+ordinary decode until all header choices are resolved, proposals truncate at
+EOS, and the draft width is clamped to the remaining `max_tokens`. DFlash KV is
+append-only, so existing prompt checkpoints remain valid; batched prefill is
+required and `INK2_BATCH_PREFILL=0` is rejected at startup.
+
+Validation: all 75 Rust tests pass. Against the plain server, a real API check
+found identical non-streaming messages, SSE output identical to non-streaming
+output, and semantically identical forced tool calls (`get_weather` with
+`{"city":"Paris"}`; generated call IDs intentionally differ).

@@ -1,5 +1,6 @@
 //! OpenAI-compatible Inkling server. One GPU worker owns the recurrent state.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -201,9 +202,46 @@ impl Prefix {
     }
 }
 
+fn speculative_next(
+    m: &mut Inkling2GpuModel,
+    journal: &super::prefill::Journal,
+    current: u32,
+    draft_len: usize,
+    queued: &mut VecDeque<u32>,
+) -> u32 {
+    assert!(queued.is_empty() && (1..=7).contains(&draft_len));
+    let candidates: Vec<u32> = m
+        .dflash2
+        .as_ref()
+        .expect("speculative decode without DFlash 2")
+        .propose(m, current, draft_len, m.pos)
+        .into_iter()
+        .take_while(|&id| !is_stop_token(id))
+        .collect();
+    if candidates.is_empty() {
+        return forward::forward_token(m, current, true);
+    }
+    let mut input = Vec::with_capacity(candidates.len() + 1);
+    input.push(current);
+    input.extend_from_slice(&candidates);
+    let predictions = forward::verify(m, &input, journal);
+    let keep = 1 + input[1..]
+        .iter()
+        .zip(&predictions)
+        .take_while(|(a, b)| a == b)
+        .count();
+    journal.commit(m, keep);
+    // Accepted rows are already in the target cache. The corrected token is
+    // pending at m.pos and becomes the anchor of the next speculative round.
+    queued.extend(input[1..keep].iter().copied());
+    queued.push_back(predictions[keep - 1]);
+    queued.pop_front().unwrap()
+}
+
 fn run_generation(
     m: &mut Inkling2GpuModel,
     prefix: &mut Option<Prefix>,
+    dflash: Option<(&super::prefill::Journal, usize)>,
     Job {
         prompt,
         policy,
@@ -250,6 +288,7 @@ fn run_generation(
     let mut body = Vec::new();
     let mut calls = 0;
     let mut emitted = 0usize;
+    let mut queued = VecDeque::new();
     while emitted < max_tokens && !tx.is_closed() {
         if !headers.is_empty() {
             next = headers[0][emitted];
@@ -326,12 +365,22 @@ fn run_generation(
         }
         emitted += 1;
         if emitted < max_tokens {
+            checkpoint.forwarded.push(next);
+            if let Some(pending) = queued.pop_front() {
+                next = pending;
+                continue;
+            }
             // The next header token is fixed until allowed names diverge.
             // Skip the vocabulary projection on those forced steps.
             let need_logits =
                 headers.is_empty() || headers.iter().any(|h| h[emitted] != headers[0][emitted]);
-            checkpoint.forwarded.push(next);
-            next = forward::forward_token(m, next, need_logits);
+            if headers.is_empty() && max_tokens - emitted > 1 && dflash.is_some() {
+                let (journal, draft_len) = dflash.unwrap();
+                let len = draft_len.min(max_tokens - emitted - 1);
+                next = speculative_next(m, journal, next, len, &mut queued);
+            } else {
+                next = forward::forward_token(m, next, need_logits);
+            }
         }
     }
     let reason = if calls > 0 {
@@ -494,14 +543,39 @@ async fn chat_completions(State(st): State<AppState>, Json(req): Json<ChatReques
     }
 }
 
-pub async fn run_inkling2_server(path: &str, port: u16, ctx_len: usize) -> Result<(), String> {
+pub async fn run_inkling2_server(
+    path: &str,
+    port: u16,
+    ctx_len: usize,
+    dflash2: Option<&str>,
+    draft_len: usize,
+) -> Result<(), String> {
+    if !(1..=7).contains(&draft_len) {
+        return Err("--draft-len must be between 1 and 7".into());
+    }
     let mut model = Inkling2GpuModel::load(path, ctx_len)?;
+    if dflash2.is_some() && model.prefill.is_none() {
+        return Err("DFlash 2 requires batched prefill; unset INK2_BATCH_PREFILL=0".into());
+    }
+    if let Some(path) = dflash2 {
+        let gguf = crate::gguf::Gguf::open(path);
+        model.dflash2 = Some(super::dflash2::Draft2::load(&model, &gguf, ctx_len));
+    }
+    let journal = model
+        .dflash2
+        .as_ref()
+        .map(|_| super::prefill::Journal::new(&model, draft_len + 1));
     let tok = Arc::new(model.tok.clone());
     let (jobs, mut rx) = mpsc::channel(16);
     std::thread::spawn(move || {
         let mut prefix = None;
         while let Some(job) = rx.blocking_recv() {
-            run_generation(&mut model, &mut prefix, job);
+            run_generation(
+                &mut model,
+                &mut prefix,
+                journal.as_ref().map(|journal| (journal, draft_len)),
+                job,
+            );
         }
     });
     let state = AppState {
@@ -519,6 +593,11 @@ pub async fn run_inkling2_server(path: &str, port: u16, ctx_len: usize) -> Resul
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| e.to_string())?;
-    eprintln!("inkling2 serve on http://{addr}");
+    eprintln!(
+        "inkling2 serve on http://{addr}{}",
+        dflash2.map_or(String::new(), |_| format!(
+            " with DFlash 2 (draft len {draft_len})"
+        ))
+    );
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }

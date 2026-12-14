@@ -554,9 +554,26 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse().ok())
             .unwrap_or(4096);
+        let dflash2 = args
+            .iter()
+            .position(|a| a == "--dflash2")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str);
+        let draft_len: usize = args
+            .iter()
+            .position(|a| a == "--draft-len")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(7);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(inkling2::serve::run_inkling2_server(&model_dir, port, ctx_len))
-            .unwrap_or_else(|e| panic!("inkling2 serve failed: {e}"));
+        rt.block_on(inkling2::serve::run_inkling2_server(
+            &model_dir,
+            port,
+            ctx_len,
+            dflash2,
+            draft_len,
+        ))
+        .unwrap_or_else(|e| panic!("inkling2 serve failed: {e}"));
         return;
     }
 

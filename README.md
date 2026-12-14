@@ -346,6 +346,19 @@ state and processes only the suffix. Non-streaming responses report
   --port 8080 --ctx 2048
 ```
 
+Enable target-verified DFlash 2 speculative decoding with `--dflash2`. The
+optional `--draft-len` selects 1–7 proposals per round (default 7). JSON and
+SSE responses use the same path, and forced tool headers fall back to ordinary
+decoding until they are resolved:
+
+```bash
+./target/release/llama-sinks \
+  --inkling2-serve ~/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf \
+  --port 8080 --ctx 2048 \
+  --dflash2 ~/models/inkling-2-mini/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf \
+  --draft-len 7
+```
+
 `reasoning_effort` (`none` … `xhigh`) selects the model's thinking budget; the
 reply separates `reasoning_content` (the thinking block) from `content`.
 Greedy CLI generation, and the crosscheck suite that validates every kernel
