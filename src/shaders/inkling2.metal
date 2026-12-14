@@ -4246,3 +4246,144 @@ DENSE_MMA(ink2_prefill_mm_q4_k, deq32_q4_k, 256, 144, float)
 DENSE_MMA(ink2_prefill_mm_q5_k, deq32_q5_k, 256, 176, float)
 DENSE_MMA(ink2_prefill_mm_q6_k, deq32_q6_k, 256, 210, float)
 DENSE_MMA(ink2_prefill_mm_iq3_xxs, deq32_iq3_xxs, 256, 98, float)
+
+// Few-row Q8_0 MMA (2..8 tokens). Each threadgroup computes 8*NT weight rows
+// by eight tokens; its simdgroups split K and keep integer weights in half
+// fragments until the Q8 block scale is applied. Ported from llama.cpp's
+// kernel_mul_mv_mma_blk RT=1 path, without batch or residual arguments.
+static inline short ink2_q8_mma_fm(ushort lane) { return ((lane / 4) & 4) + ((lane / 2) % 4); }
+static inline short ink2_q8_mma_fn(ushort lane) { return ((lane / 4) & 2) * 2 + (lane % 2) * 2; }
+
+static inline half2 ink2_q8_mma_frag(ushort4 q, short step) {
+    constexpr ushort sign_bits = 0x8080;
+    constexpr ushort byte_mask = 0x00FF;
+    constexpr ushort f16_1024 = 0x6400;
+    q ^= ushort4(sign_bits);
+    const ushort2 w = step < 2 ? q.xy : q.zw;
+    const ushort2 qq = step % 2 == 0 ? w : w >> 8;
+    const half2 value = as_type<half2>((qq & ushort2(byte_mask)) | ushort2(f16_1024));
+    return value - half2(1152.0h);
+}
+
+template<short NT>
+static inline void ink2_q8_mma_load_a(
+        device const ushort * const x[NT], int off, short fn,
+        thread ushort4 *q, thread float *d) {
+    for (short t = 0; t < NT; ++t) {
+        device const ushort *qs = x[t] + off;
+        q[t] = ushort4(qs[0], qs[1], qs[2], qs[3]);
+        d[t] = as_type<half>(*(qs - (1 + 2 * fn)));
+    }
+}
+
+static inline void ink2_q8_mma_load_b(
+        device const float2 * const y[2], int ib,
+        thread float2 *b0, thread float2 *b1) {
+    for (short e = 0; e < 2; ++e) {
+        b0[e] = y[e][ib * 16];
+        b1[e] = y[e][ib * 16 + 2];
+    }
+}
+
+template<short NT>
+static inline void ink2_q8_mma_impl(
+        device const uchar *w, device const float *x, device float *out,
+        constant uint &K, constant uint &rows, constant uint &tokens, constant uint &nsg,
+        threadgroup char *smem,
+        uint3 tgpig, ushort tiisg, ushort sgitg) {
+    const short fm = ink2_q8_mma_fm(tiisg);
+    const short fn = ink2_q8_mma_fn(tiisg);
+    const int first_row = tgpig.x * (8 * NT);
+    const int nb = K / 32;
+
+    device const ushort *weights[NT];
+    for (short t = 0; t < NT; ++t) {
+        const uint row = min(first_row + 8 * t + fm, (int)rows - 1);
+        weights[t] = (device const ushort *)(w + (size_t)row * nb * 34) + 1 + 2 * fn;
+    }
+    device const float2 *activations[2];
+    for (short e = 0; e < 2; ++e) {
+        const uint token = min((uint)(fn + e), tokens - 1);
+        activations[e] = (device const float2 *)(x + (size_t)token * K + 8 * (fm / 2) + 2 * (fm % 2));
+    }
+
+    float acc[NT][2] = {};
+    ushort4 q[NT];
+    float d[NT];
+    float2 b0[2], b1[2];
+    const int ib0 = min((int)sgitg, nb - 1);
+    ink2_q8_mma_load_a<NT>(weights, ib0 * 17, fn, q, d);
+    ink2_q8_mma_load_b(activations, ib0, b0, b1);
+
+    for (int ib = sgitg; ib < nb; ib += nsg) {
+        ushort4 qc[NT];
+        float dc[NT];
+        for (short t = 0; t < NT; ++t) {
+            qc[t] = q[t];
+            dc[t] = d[t];
+        }
+        const float2 b0c[2] = {b0[0], b0[1]};
+        const float2 b1c[2] = {b1[0], b1[1]};
+
+        const int ibn = min(ib + (int)nsg, nb - 1);
+        ink2_q8_mma_load_a<NT>(weights, ibn * 17, fn, q, d);
+        ink2_q8_mma_load_b(activations, ibn, b0, b1);
+
+        simdgroup_float8x8 mp[NT];
+        for (short t = 0; t < NT; ++t) mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        for (short step = 0; step < 4; ++step) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = step >= 2 ? b1c[0] : b0c[0];
+            const float2 v1 = step >= 2 ? b1c[1] : b0c[1];
+            mb.thread_elements()[0] = step % 2 ? v0.y : v0.x;
+            mb.thread_elements()[1] = step % 2 ? v1.y : v1.x;
+            for (short t = 0; t < NT; ++t) {
+                const half2 h = ink2_q8_mma_frag(qc[t], step);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+                simdgroup_multiply_accumulate(mp[t], ma, mb, mp[t]);
+            }
+        }
+        for (short t = 0; t < NT; ++t) {
+            acc[t][0] = fma(dc[t], mp[t].thread_elements()[0], acc[t][0]);
+            acc[t][1] = fma(dc[t], mp[t].thread_elements()[1], acc[t][1]);
+        }
+    }
+
+    threadgroup float *red = (threadgroup float *)smem;
+    for (short t = 0; t < NT; ++t) {
+        red[(sgitg * NT + t) * 64 + 2 * tiisg] = acc[t][0];
+        red[(sgitg * NT + t) * 64 + 2 * tiisg + 1] = acc[t][1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = sgitg * 32 + tiisg; idx < NT * 64; idx += nsg * 32) {
+        float sum = 0.0f;
+        for (uint sg = 0; sg < nsg; ++sg) sum += red[sg * NT * 64 + idx];
+        const short t = idx / 64;
+        const short lane = (idx % 64) / 2;
+        const short e = idx % 2;
+        const int row = first_row + 8 * t + ink2_q8_mma_fm(lane);
+        const int token = ink2_q8_mma_fn(lane) + e;
+        if (row < (int)rows && token < (int)tokens) out[(size_t)token * rows + row] = sum;
+    }
+}
+
+#define INK2_Q8_MMA_KERNEL(NAME, NT)                                                        \
+kernel void NAME(device const uchar *w [[buffer(0)]],                                      \
+                 device const float *x [[buffer(1)]],                                       \
+                 device float *out [[buffer(2)]],                                           \
+                 constant uint &K [[buffer(3)]],                                            \
+                 constant uint &rows [[buffer(4)]],                                         \
+                 constant uint &tokens [[buffer(5)]],                                       \
+                 constant uint &nsg [[buffer(6)]],                                          \
+                 threadgroup char *smem [[threadgroup(0)]],                                 \
+                 uint3 tgpig [[threadgroup_position_in_grid]],                              \
+                 ushort tiisg [[thread_index_in_simdgroup]],                                \
+                 ushort sgitg [[simdgroup_index_in_threadgroup]]) {                         \
+    ink2_q8_mma_impl<NT>(w, x, out, K, rows, tokens, nsg, smem, tgpig, tiisg, sgitg);     \
+}
+
+INK2_Q8_MMA_KERNEL(ink2_verify_q8_mma_nt1, 1)
+INK2_Q8_MMA_KERNEL(ink2_verify_q8_mma_nt2, 2)
+INK2_Q8_MMA_KERNEL(ink2_verify_q8_mma_nt4, 4)

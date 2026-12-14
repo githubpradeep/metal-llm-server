@@ -335,8 +335,11 @@ Any OpenAI-compatible client works if you set `base_url=http://127.0.0.1:8080/v1
 ### Inkling 2 Mini
 
 The OpenAI-compatible server accepts `POST /v1/chat/completions` with JSON or
-SSE responses. A single GPU worker processes up to 16 queued requests in order.
-If a request repeats or extends the last prompt, the worker restores the prompt
+SSE responses. `messages[].content` accepts a string or an array of `text`,
+`input_text`, and `output_text` parts. A single GPU worker processes up to 16
+queued requests in order. Long histories must fit `--ctx`; the 400 response
+reports `prompt_tokens` and `context_length` instead of silently truncating
+them. If a request repeats or extends the last prompt, the worker restores the prompt
 state and processes only the suffix. Non-streaming responses report
 `usage.prompt_tokens_details.cached_tokens`.
 
@@ -347,7 +350,7 @@ state and processes only the suffix. Non-streaming responses report
 ```
 
 Enable target-verified DFlash 2 speculative decoding with `--dflash2`. The
-optional `--draft-len` selects 1–7 proposals per round (default 7). JSON and
+optional `--draft-len` selects 1–7 proposals per round (default 3). JSON and
 SSE responses use the same path, and forced tool headers fall back to ordinary
 decoding until they are resolved:
 
@@ -358,6 +361,10 @@ decoding until they are resolved:
   --dflash2 ~/models/inkling-2-mini/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf \
   --draft-len 7
 ```
+
+The server uses the original IQ4_XS head and few-row Q8_0 MMA projections by
+default. Set `INK2_VERIFY_Q8_MMA=0` for the older projection path, and
+`INK2_DF2_STATS=1` to log acceptance plus draft/verify/commit timings.
 
 `reasoning_effort` (`none` … `xhigh`) selects the model's thinking budget; the
 reply separates `reasoning_content` (the thinking block) from `content`.

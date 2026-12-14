@@ -564,7 +564,7 @@ fn main() {
             .position(|a| a == "--draft-len")
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse().ok())
-            .unwrap_or(7);
+            .unwrap_or(3);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(inkling2::serve::run_inkling2_server(
             &model_dir,

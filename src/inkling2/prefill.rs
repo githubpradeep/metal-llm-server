@@ -33,6 +33,8 @@ pub(super) struct Pipelines {
     dense: [ComputePipelineState; 8],
     pub(super) verify: [ComputePipelineState; 8],
     pub(super) verify8: [ComputePipelineState; 8],
+    verify_q8_mma: [ComputePipelineState; 3],
+    pub(super) verify_q8_mma_on: bool,
     pub(super) verify_head: ComputePipelineState,
     expert_up: [ComputePipelineState; 4],
     expert_down: [ComputePipelineState; 2],
@@ -71,6 +73,8 @@ impl Pipelines {
                 "f32", "f16", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "iq3_xxs",
             ]
             .map(|ty| get(&format!("ink2_verify8_{ty}"))),
+            verify_q8_mma: ["nt1", "nt2", "nt4"].map(|nt| get(&format!("ink2_verify_q8_mma_{nt}"))),
+            verify_q8_mma_on: std::env::var("INK2_VERIFY_Q8_MMA").as_deref() != Ok("0"),
             expert_up: ["iq1_s", "iq2_xxs", "iq2_xs", "iq2_s"]
                 .map(|ty| get(&format!("ink2_prefill_up_{ty}"))),
             expert_down: ["q2_0", "nvfp4"].map(|ty| get(&format!("ink2_prefill_down_{ty}"))),
@@ -174,6 +178,61 @@ pub(super) fn dispatch(
     );
 }
 
+pub(super) fn dispatch_q8_mma(
+    enc: &ComputeCommandEncoderRef,
+    pipes: &Pipelines,
+    w: &Buffer,
+    x: &Buffer,
+    y: &Buffer,
+    k: u32,
+    rows: u32,
+    tokens: u32,
+) {
+    assert_eq!(k % 32, 0);
+    assert!((2..=8).contains(&tokens));
+    let mut nsg = if rows <= 64 {
+        32
+    } else if rows <= 6144 {
+        16
+    } else {
+        8
+    };
+    while nsg > k / 32 {
+        nsg /= 2;
+    }
+    let mut nt = 4u32;
+    let nt_rows = (rows / 1024).max(1);
+    let nt_smem = 16384 / (nsg * 256);
+    while nt > nt_rows.min(nt_smem).max(1) {
+        nt /= 2;
+    }
+    let pipeline = &pipes.verify_q8_mma[nt as usize / 2];
+    while 32 * nsg as u64 > pipeline.max_total_threads_per_threadgroup() {
+        nsg /= 2;
+    }
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(w), 0);
+    enc.set_buffer(1, Some(x), 0);
+    enc.set_buffer(2, Some(y), 0);
+    enc.set_bytes(3, 4, &k as *const u32 as *const _);
+    enc.set_bytes(4, 4, &rows as *const u32 as *const _);
+    enc.set_bytes(5, 4, &tokens as *const u32 as *const _);
+    enc.set_bytes(6, 4, &nsg as *const u32 as *const _);
+    enc.set_threadgroup_memory_length(0, (nsg * nt * 256) as u64);
+    enc.dispatch_thread_groups(
+        MTLSize {
+            width: rows.div_ceil(8 * nt) as u64,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: (32 * nsg) as u64,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
 struct LayerBatch<'a> {
     enc: &'a ComputeCommandEncoderRef,
     metal: &'a InkMetal,
@@ -200,6 +259,14 @@ impl LayerBatch<'_> {
             ggml_type::IQ3_XXS => 7,
             _ => panic!("unsupported Inkling prefill projection type {ty}"),
         };
+        if self.small
+            && self.pipes.verify_q8_mma_on
+            && ty == ggml_type::Q8_0
+            && (2..=8).contains(&self.n)
+        {
+            dispatch_q8_mma(self.enc, self.pipes, w, x, y, k, rows, self.n);
+            return;
+        }
         if self.small && !self.mma_small {
             // Five to eight rows fit one eight-column group, which halves the
             // weight-row walks against the four-column kernel.

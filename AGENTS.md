@@ -1113,7 +1113,7 @@ longer is.
 ### E43. DFlash 2 wired into the OpenAI server (2026-12-14)
 
 `--inkling2-serve` now accepts `--dflash2 PATH` and `--draft-len 1..7`
-(default 7). The worker uses the same propose -> target verify -> accepted
+(default 3 after the server sweep in E44). The worker uses the same propose -> target verify -> accepted
 prefix journal commit as LoopSpec, then feeds accepted and corrected tokens
 through the existing text/tool/SSE router in order. Forced tool headers use
 ordinary decode until all header choices are resolved, proposals truncate at
@@ -1125,3 +1125,49 @@ Validation: all 75 Rust tests pass. Against the plain server, a real API check
 found identical non-streaming messages, SSE output identical to non-streaming
 output, and semantically identical forced tool calls (`get_weather` with
 `{"city":"Paris"}`; generated call IDs intentionally differ).
+
+### E44. Server reaches and passes llama.cpp DFlash 2 on the fair prompt (2026-12-14)
+
+The first same-prompt server comparison (55 tokens, temperature 0, 96 output
+tokens) was **13.93 tok/s ours vs 19.76 upstream**. HTTP was not the problem:
+DFlash execution dominated. Our plain server measured 17.77 on the same prompt.
+
+Measured changes:
+
+| Change | Server tok/s |
+|---|---:|
+| Initial DFlash 2 server | 13.93 |
+| Original IQ4_XS head, dequantized once for 8 rows | 14.47 |
+| Best fixed-length sweep before draft fusion (len 5) | 16.95 |
+| GPU predecessor setup + Q8 eight-row reuse (len 3) | 18.73 |
+| Acceptance-reactive draft lengths (rejected) | 16.64 |
+| **Q8_0 few-row MMA, len 3** | **21.35** |
+
+`src/shaders/inkling2.metal` now has the upstream RT=1 Q8_0 integer-MMA path
+(NT 1/2/4, NSG K-slices, late block scale) for 2–8 rows. It is used by target
+verification and DFlash projections. `INK2_VERIFY_Q8_MMA=0` restores the old
+matvec. The shared head stays in its original 246 MB IQ4_XS format rather than
+streaming the 922 MB F16 expansion twice. GPU `df2_previous` removes the second
+proposal command buffer. Server default draft length is 3; length 7 remains
+useful for highly predictable code.
+
+Correctness: real-weight DFlash selftests pass, teacher-forced verification at
+2/3/4/8 rows passes, greedy output matches, and 75 Rust tests pass. The MMA
+win is from the same server benchmark prompt where the baseline was 13.93;
+upstream's 19.76 is the paired reference. A fresh run with default settings
+(draft length 3, MMA on) measured **19.93 tok/s**, slightly above that upstream
+reference. A second code prompt also favored fixed length 3 over 7; the
+acceptance-reactive scheduler remains rejected. Final JSON, SSE, and forced
+tool-call comparisons all match the plain server.
+
+### E45. OpenAI content-part arrays (Pi client) (2026-12-14)
+
+`tools::Message.content` previously accepted only strings, so Pi failed with
+`messages[1].content: invalid type: sequence, expected a string`. The custom
+deserializer now accepts a string, null, or an array of `text`, `input_text`,
+and `output_text` parts, concatenating their string `text` fields. Other part
+types still fail explicitly because this engine has no image/audio input.
+Two unit tests cover string/parts/null and rejection; full suite is 77/77.
+README documents the accepted forms. A live API check confirmed that a
+`text` + `input_text` array produces the same completion as the equivalent
+string, with JSON/SSE/tool-call comparisons still green.

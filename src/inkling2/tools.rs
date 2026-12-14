@@ -1,14 +1,43 @@
 //! Inkling's native tool_declare and content_invoke_tool_json wire format.
 use super::{encode_chat, encode_text, special::*, ThinkingEffort};
 use crate::server::{FunctionCall, Tool, ToolCall};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokenizers::Tokenizer;
 
+fn text_content<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                let kind = part["type"].as_str().unwrap_or_default();
+                if !matches!(kind, "text" | "input_text" | "output_text") {
+                    return Err(D::Error::custom("only text content parts are supported"));
+                }
+                let piece = part["text"].as_str().ok_or_else(|| {
+                    D::Error::custom("text content part needs a string text field")
+                })?;
+                text.push_str(piece);
+            }
+            Ok(Some(text))
+        }
+        _ => Err(D::Error::custom(
+            "expected a string or an array of text content parts",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Message {
     role: String,
+    #[serde(default, deserialize_with = "text_content")]
     content: Option<String>,
     reasoning_content: Option<String>,
     name: Option<String>,
@@ -237,5 +266,45 @@ impl Policy {
                 arguments: args.to_string(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_string_and_text_part_content() {
+        let plain: Message = serde_json::from_value(json!({
+            "role": "user", "content": "hello"
+        }))
+        .unwrap();
+        assert_eq!(plain.content.as_deref(), Some("hello"));
+
+        let parts: Message = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hello "},
+                {"type": "input_text", "text": "world"},
+                {"type": "output_text", "text": "!"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parts.content.as_deref(), Some("hello world!"));
+
+        let null: Message = serde_json::from_value(json!({
+            "role": "assistant", "content": null
+        }))
+        .unwrap();
+        assert_eq!(null.content, None);
+    }
+
+    #[test]
+    fn rejects_non_text_content_parts() {
+        let result: Result<Message, _> = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        }));
+        assert!(result.is_err());
     }
 }

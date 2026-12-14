@@ -6,7 +6,7 @@
 
 use super::{prefill::dispatch, Inkling2GpuModel as Model};
 use crate::gguf::{
-    ggml_type::{F16, F32, Q8_0},
+    ggml_type::{F16, F32, IQ4_XS, Q8_0},
     Gguf,
 };
 use metal::{Buffer, ComputeCommandEncoderRef as Encoder, ComputePipelineState as Pipe};
@@ -52,6 +52,7 @@ pub(super) struct Draft2 {
     encoder_norm: Buffer,
     token_norm: Buffer,
     output_norm: Buffer,
+    head_iq4: Buffer,
     selector_hidden: Buffer,
     selector_previous: Buffer,
     selector_next: Buffer,
@@ -60,9 +61,11 @@ pub(super) struct Draft2 {
     scale_pipe: Pipe,
     conv_pipe: Pipe,
     selector_pipe: Pipe,
+    previous_pipe: Pipe,
     rope_pipe: Pipe,
     attention_pipe: Pipe,
     swiglu_pipe: Pipe,
+    head_iq4_pipe: Pipe,
     topk_pipe: Pipe,
     feature_input: Buffer,
     fused: Buffer,
@@ -197,6 +200,16 @@ impl Draft2 {
             encoder_norm: weight("enc.output_norm.weight", F32, &[H as u64]),
             token_norm: weight("token_embd_norm.weight", F32, &[H as u64]),
             output_norm: weight("output_norm.weight", F32, &[H as u64]),
+            head_iq4: {
+                let info = m
+                    .gguf
+                    .tensor("output.weight")
+                    .expect("target output.weight");
+                assert_eq!(info.ggml_type, IQ4_XS);
+                assert_eq!(info.dims[0], H as u64);
+                assert!(info.dims[1] >= VOCAB as u64);
+                metal.buffer_from_slice_no_copy(m.gguf.tensor_raw("output.weight"))
+            },
             selector_hidden: weight("selector_hidden.weight", Q8_0, &[H as u64, RANK as u64]),
             selector_previous: weight(
                 "selector_predecessor.weight",
@@ -213,9 +226,11 @@ impl Draft2 {
             scale_pipe: pipe("df2_scale"),
             conv_pipe: pipe("df2_conv"),
             selector_pipe: pipe("df2_selector"),
+            previous_pipe: pipe("df2_previous"),
             rope_pipe: pipe("df2_rope"),
             attention_pipe: pipe("df2_attention"),
             swiglu_pipe: pipe("df2_swiglu"),
+            head_iq4_pipe: pipe("df2_head_iq4xs"),
             topk_pipe: pipe("df2_topk"),
             feature_input: buf(super::forward::CHUNK * 4 * H as usize),
             fused: buf(super::forward::CHUNK * H as usize),
@@ -258,12 +273,22 @@ impl Draft2 {
         rows: u32,
         n: u32,
     ) {
+        let pipelines = m.metal.prefill.as_ref().unwrap();
+        if pipelines.verify_q8_mma_on && (2..=8).contains(&n) {
+            super::prefill::dispatch_q8_mma(e, pipelines, w, x, y, k, rows, n);
+            return;
+        }
+        let (pipeline, per) = if (5..=8).contains(&n) {
+            (&pipelines.verify8[3], 8)
+        } else {
+            (&pipelines.verify[3], 4)
+        };
         dispatch(
             e,
-            &m.metal.prefill.as_ref().unwrap().verify[3],
+            pipeline,
             &[w, x, y],
             &[k, rows, n],
-            (rows, n.div_ceil(4)),
+            (rows, n.div_ceil(per)),
             32,
         );
     }
@@ -342,6 +367,17 @@ impl Draft2 {
     }
 
     fn encode_head(&self, m: &Model, e: &Encoder, rows: u32) {
+        if std::env::var("INK2_DF2_HEAD_F16").as_deref() != Ok("1") {
+            dispatch(
+                e,
+                &self.head_iq4_pipe,
+                &[&self.head_iq4, &self.norm, &self.logits],
+                &[VOCAB, rows],
+                (VOCAB, rows.div_ceil(8)),
+                32,
+            );
+            return;
+        }
         let pipeline = &m.metal.prefill.as_ref().unwrap().verify_head;
         for start in (0..rows).step_by(4) {
             let count = (rows - start).min(4);
@@ -642,24 +678,14 @@ impl Draft2 {
                 RANK,
                 rows,
             );
-            e.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
-            assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed);
-
-            let candidates = read_u32(&self.candidates, (BLOCK * TOPK) as usize);
-            let mut previous = vec![0u32; (BLOCK * TOPK) as usize];
-            previous[TOPK as usize] = anchor;
-            for pos in 2..rows as usize {
-                let source = (pos - 1) * TOPK as usize;
-                let destination = pos * TOPK as usize;
-                previous[destination..destination + TOPK as usize]
-                    .copy_from_slice(&candidates[source..source + TOPK as usize]);
-            }
-            write_u32(&self.previous, &previous);
-
-            let cb = metal.queue.new_command_buffer();
-            let e = metal.new_encoder(cb);
+            dispatch(
+                e,
+                &self.previous_pipe,
+                &[&self.candidates, &self.previous],
+                &[anchor, rows],
+                (rows, 1),
+                32,
+            );
             self.encode_selector(
                 e,
                 &self.candidates,
@@ -689,6 +715,7 @@ impl Draft2 {
             cb.wait_until_completed();
             assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed);
 
+            let candidates = read_u32(&self.candidates, (BLOCK * TOPK) as usize);
             let out = self.walk(&candidates, rows);
             if std::env::var("INK2_DF2_DEBUG").is_ok() {
                 let unary = read_f32(&self.unary, (BLOCK * TOPK) as usize);

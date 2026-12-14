@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -202,14 +203,25 @@ impl Prefix {
     }
 }
 
+#[derive(Default)]
+struct SpecStats {
+    proposed: usize,
+    accepted: usize,
+    draft: Duration,
+    verify: Duration,
+    commit: Duration,
+}
+
 fn speculative_next(
     m: &mut Inkling2GpuModel,
     journal: &super::prefill::Journal,
     current: u32,
     draft_len: usize,
     queued: &mut VecDeque<u32>,
+    stats: &mut SpecStats,
 ) -> u32 {
     assert!(queued.is_empty() && (1..=7).contains(&draft_len));
+    let started = Instant::now();
     let candidates: Vec<u32> = m
         .dflash2
         .as_ref()
@@ -218,19 +230,26 @@ fn speculative_next(
         .into_iter()
         .take_while(|&id| !is_stop_token(id))
         .collect();
+    stats.draft += started.elapsed();
     if candidates.is_empty() {
         return forward::forward_token(m, current, true);
     }
+    stats.proposed += candidates.len();
     let mut input = Vec::with_capacity(candidates.len() + 1);
     input.push(current);
     input.extend_from_slice(&candidates);
+    let started = Instant::now();
     let predictions = forward::verify(m, &input, journal);
+    stats.verify += started.elapsed();
     let keep = 1 + input[1..]
         .iter()
         .zip(&predictions)
         .take_while(|(a, b)| a == b)
         .count();
+    let started = Instant::now();
     journal.commit(m, keep);
+    stats.commit += started.elapsed();
+    stats.accepted += keep - 1;
     // Accepted rows are already in the target cache. The corrected token is
     // pending at m.pos and becomes the anchor of the next speculative round.
     queued.extend(input[1..keep].iter().copied());
@@ -289,6 +308,7 @@ fn run_generation(
     let mut calls = 0;
     let mut emitted = 0usize;
     let mut queued = VecDeque::new();
+    let mut spec_stats = SpecStats::default();
     while emitted < max_tokens && !tx.is_closed() {
         if !headers.is_empty() {
             next = headers[0][emitted];
@@ -377,7 +397,7 @@ fn run_generation(
             if headers.is_empty() && max_tokens - emitted > 1 && dflash.is_some() {
                 let (journal, draft_len) = dflash.unwrap();
                 let len = draft_len.min(max_tokens - emitted - 1);
-                next = speculative_next(m, journal, next, len, &mut queued);
+                next = speculative_next(m, journal, next, len, &mut queued, &mut spec_stats);
             } else {
                 next = forward::forward_token(m, next, need_logits);
             }
@@ -390,6 +410,17 @@ fn run_generation(
     } else {
         "stop"
     };
+    if dflash.is_some() && std::env::var("INK2_DF2_STATS").as_deref() == Ok("1") {
+        let percent = 100.0 * spec_stats.accepted as f64 / spec_stats.proposed.max(1) as f64;
+        eprintln!(
+            "dflash2 accepted={}/{} ({percent:.1}%) draft_ms={} verify_ms={} commit_ms={}",
+            spec_stats.accepted,
+            spec_stats.proposed,
+            spec_stats.draft.as_millis(),
+            spec_stats.verify.as_millis(),
+            spec_stats.commit.as_millis(),
+        );
+    }
     let _ = tx.blocking_send(GenPiece::Done {
         reason,
         tokens: emitted,
@@ -426,7 +457,25 @@ async fn chat_completions(State(st): State<AppState>, Json(req): Json<ChatReques
 
     let (tx, rx) = mpsc::channel::<GenPiece>(64);
     if prompt.len() >= st.ctx_len || req.max_tokens == 0 {
-        return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Prompt must fit context and max_tokens must be positive"}}))).into_response();
+        let message = if req.max_tokens == 0 {
+            "max_tokens must be positive".to_string()
+        } else {
+            format!(
+                "Prompt has {n_prompt} tokens, which does not fit --ctx {}. Increase --ctx or shorten the conversation",
+                st.ctx_len
+            )
+        };
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error":{
+                "type":"invalid_request_error",
+                "message":message,
+                "prompt_tokens":n_prompt,
+                "context_length":st.ctx_len,
+                "max_tokens":req.max_tokens,
+            }})),
+        )
+            .into_response();
     }
     let max_tokens = req.max_tokens.min(st.ctx_len - prompt.len());
     if st
