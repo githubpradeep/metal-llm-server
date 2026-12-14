@@ -392,6 +392,16 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--ink2-dflash2-selftest") {
+        let i = args.iter().position(|a| a == "--ink2-dflash2-selftest").unwrap();
+        let draft = args.get(i + 1).expect("--ink2-dflash2-selftest needs the DFlash 2 GGUF");
+        inkling2::dselftest::run(&model_dir, draft);
+        return;
+    }
+    if args.iter().any(|a| a == "--ink2-loopspec") {
+        inkling2::loopspec::run(&model_dir, &args);
+        return;
+    }
     // Paired benchmark: identical prompts to `tools/ink2_bench.py`, so ours and
     // llama.cpp can be compared case by case (see docs/12_inkling2_parity_plan.md).
     if args.iter().any(|a| a == "--inkling2-bench") {

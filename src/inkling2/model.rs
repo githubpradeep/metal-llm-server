@@ -263,6 +263,8 @@ pub struct Inkling2GpuModel {
     /// Batch the dense attention prep (mix/norm/qkv projections) over a chunk.
     pub batch_dense: bool,
     pub(super) prefill: Option<super::prefill::Scratch>,
+    pub(super) dspark: Option<super::dspark::DSpark>,
+    pub(super) dflash2: Option<super::dflash2::Draft2>,
     // Used by the prefill crosscheck: [cache slot][position][top-k].
     pub(super) route_trace: Option<(Buffer, usize)>,
     /// KV cache element width in bytes (4 = FP32, 2 = FP16).
@@ -495,6 +497,8 @@ impl Inkling2GpuModel {
             batch_dense,
             prefill,
             route_trace: None,
+            dspark: None,
+            dflash2: None,
             kv_element_bytes,
         })
     }

@@ -154,13 +154,13 @@ pub fn run(m: &mut Inkling2GpuModel) {
         let gu = &layer.gate_up;
         let dn = &layer.down;
         let ms_up = time(&metal, 20, |enc| {
-            metal.encode_moe_gate_up(enc, gu, &sc.ffn_normed, &sc.router_ids, &metal.ones_128, &sc.h)
+            metal.encode_moe_gate_up(enc, gu, &sc.ffn_normed, &sc.router_ids, &metal.ones_128, &sc.h, 8)
         });
         let ms_dn = time(&metal, 20, |enc| {
-            metal.encode_moe_down(enc, dn, &sc.h, &sc.router_ids, &metal.ones_128, &sc.per_expert)
+            metal.encode_moe_down(enc, dn, &sc.h, &sc.router_ids, &metal.ones_128, &sc.per_expert, 8)
         });
         let ms_red = time(&metal, 20, |enc| {
-            metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD as u32)
+            metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD as u32, 8)
         });
         rows.push(Row { name: "expert gate_up (8)".to_string(), per_token: n_layers, ms: ms_up, bytes: 0.0 });
         rows.push(Row { name: "expert down (8)".to_string(), per_token: n_layers, ms: ms_dn, bytes: 0.0 });

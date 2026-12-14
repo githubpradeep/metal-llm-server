@@ -878,3 +878,234 @@ and dense ~14 ms. Closing it needs, in order:
    graph in `docs/12` (one dispatch per stage per chunk, repeated passes
    included) is the lever; `ink2_mix`/`ink2_rms_norm_rows`/`mul_mm`/the grouped
    expert kernels are already written for it.
+
+---
+
+## Inkling 2 Mini — DSpark/DFlash 2 on Metal, and why pick-dedup experts lose
+## (2026-12-13)
+
+Baseline on the M1 Pro (16 GB), `--inkling2-bench --ctx 2048 --lens 32,376,1024
+-n 32`: decode **17.70 / 17.59 / 17.25 tok/s**. Single-decode weight streams per
+token (`tools/ink2_weight_budget.py`): projections 1.236 GB (Q8_0 0.918 of it),
+F16 head 0.922 GB, active experts 0.920 GB, loop control 0.226 GB, router
+0.057 GB = 3.36 GB. At 144 GB/s that is 23.3 ms of a ~57 ms step.
+
+### E37. The external drafter was the missing half, not our verifier
+
+Measured with `tools/ink2_spec_study.py` against a Release build of upstream
+`06e5baa97` and the Unsloth `b12649-mix-c7059d6` macOS binary, same target
+GGUF (`2f953a44…`), 57-token Python prompt, temperature 0, 96 generated
+tokens, one slot, no cache reuse:
+
+| Server | Mode | Accepted | Decode tok/s |
+|---|---|---:|---:|
+| Unsloth | plain | — | 15.18 / 15.19 |
+| Unsloth | old DSpark 2 | 58/74 | 18.78 |
+| Unsloth | current DSpark 3 | 67/82 | 19.28 |
+| upstream | plain | — | 15.34 / 15.34 |
+| upstream | current DSpark 3 | 67/82 | 18.80 |
+| upstream | **DFlash 2, 7** | **82/89** | **28.64** |
+
+(Idle machine. The first pass of this table ran at load average 20+ and read
+16.06/17.94/18.67/15.44/16.43/27.98 — the drafter ratios held, the DSpark
+absolutes were load-limited.)
+
+`incoai/Inkling-2-Mini-DFlash2` (Q8_0 GGUF `fb1401ea…`) at depth 7 over three
+cases, two runs each: code 27.8/27.9 (plain 15.2), 1017-token context
+22.7/23.4 (plain 9.9), prose **10.3/10.5 (plain 15.2)** — prose collapses
+because acceptance falls to 59/239, so the backoff in the roadmap below is not
+optional. Text hashes matched greedy except one depth-3 prose run that did not
+recur. The installed Homebrew binary predates the Inkling DFlash 2 merge and
+accepted **0/242**; a 0-acceptance smoke test is never evidence about a drafter.
+
+**This is the finding that matters: DSpark is not the drafter to chase.**
+Our own DSpark was already at parity (18.6 vs llama.cpp 17.6 and 16.4), so
+the ~7% gain was the technique's ceiling on this MoE, not an implementation
+gap. DFlash 2's 7.3 tokens per round is what makes verification pay.
+
+### E38. Expert pick-dedup is slower, and the reason is structural
+
+`INK2_VERIFY_REUSE=1`: one SIMD group ballots the picks of its expert (two
+`simd_sum` masks covering up to 64 picks), the first pick computes every pick
+of that run in chunks of four, results scatter back to the original slots so
+the caller's weighted reduction is unchanged. `[A16]` compares it against the
+flat `(token, slot)` kernels on collision-heavy routing at 2/3/4/8 rows on
+blocks 0/5/16: **bit-identical** (max 1.4e-6, mostly 0.0).
+
+| verify rows | flat ms | reuse ms |
+|---:|---:|---:|
+| 2 | 96.73 / 98.42 | 120.53 / 108.12 |
+| 3 | 123.65 / 125.82 | 132.42 / 134.56 |
+| 8 | 285.98 / 287.76 | 306.83 / 306.40 |
+
+(Two interleaved runs. An earlier pair taken while the machine was at load
+average 33 read 98/138/125/134/156/168/289/310 — same ordering, so the
+conclusion never depended on a quiet box.)
+
+Measured redundancy is high (34.6% at 3 rows, 55.8% at 8), so the work saved
+was real. It still lost, because the flat path is **saturated on pick
+parallelism** (64 picks × 288 threadgroups at 8 rows), and this kernel trades
+`k` parallel threadgroups for `k` serial picks inside one. Work down 56%,
+parallelism down by the same factor, plus `acc[4][8]` and four `float4x4`
+activation fragments per lane cost occupancy. Deduping across rows does not
+even save the activation read — different rows are different tokens.
+**A matvec shaped like this cannot win by deduplicating picks.** To cut the
+expert stream and keep the parallelism you need weights read once per tile
+across rows: 8×8 `simdgroup_matrix` tiles, i.e. llama.cpp's few-row MMA
+(`#29869`, and `#30047` for `MUL_MAT_ID`), not a leader/serialise scheme.
+
+The 8-row reward is still large — `INK2_PROFILE_ROWS=8 --profile-verify` on
+the same prompt: baseline 291.78 ms = gate/up 117.82 + dense 79.78 + down
+47.08 + head 11.37 + ~36 ms of routing/control/mix/conv. Every one of those
+scales ~linearly in rows at 8 rows, so the headroom is in per-row tile reuse,
+not in routing.
+
+### Next, in measured order
+
+1. Port the few-row MMA kernel for the two formats that dominate: Q8_0
+   (0.918 GB of projections) and Q6_K (0.203 GB), two to eight rows, weights
+   loaded straight into `simdgroup_half8x8` fragments exactly as `#29869`
+   does (integer weights are exact in half; only the K-slice order changes).
+   Gate it on `[A16]`-style comparison plus the greedy/logit checks. Then the
+   expert MMA over a compacted bucket — note `#30047` would pick matvec at
+   our 0.5 assignments per *available* expert, but 2.26 per *active* expert.
+2. Only then the DFlash 2 draft graph (5 layers, noncausal block 8, conv
+   kernel 2/group 16, rank-256 top-16 selector lattice, softcap 30) — it is
+   what turns 8 rows into 7.3 tokens, and 8 rows costs 289 ms today.
+3. Confidence-gated verify length with plain-segment fallback, or prose
+   regresses (measured above).
+
+### E39. Tiled dense MMA at short row counts, and the eight-column matvec
+
+`INK2_VERIFY_MMA=1` routes the short-verify projections through the existing
+tiled `simdgroup_matrix` kernels (`ink2_prefill_mm_*`, 64 weight rows and 32
+token columns per threadgroup) instead of `VERIFY_MV`. Quiet machine, two
+interleaved runs each: **3 rows 123.93/124.71 flat vs 234.75/234.88 MMA
+(1.89x slower); 8 rows 287.51/285.69 vs 346.35/347.85 (1.21x slower)**. It
+dequantises each weight row once per 64-row tile but leaves 48 threadgroups
+for a 3072-row projection and pads activations to 32 tokens.
+
+`VERIFY_MV_T8` (default on, `INK2_VERIFY_T8=0` restores) gives five to eight
+rows one eight-column threadgroup instead of two four-column groups, so each
+weight row is walked once. Three interleaved runs: **8 rows 291.13 -> 287.02
+(-1.4%), 9 rows 331.26 -> 327.90 (-1.0%), 16 rows 558.12 -> 549.08 (-1.6%)**,
+with the four-row control unchanged (155.89 vs 155.61), which bounds the noise
+at about 1.5%. Small because it only removes the weight unpack — the eight
+token dot sets are unchanged, and those dominate.
+
+Both confirm the same rule as E38: at 2-8 rows this GPU is limited by
+parallelism and dot throughput, not by weight traffic. Verification is close
+to its floor in this shape (~292 ms for 8 rows against the reference engine's
+~255 ms), so the remaining gap is the drafter's 1.85 vs 7.31 tokens per round,
+not the verifier.
+
+### E40. DFlash 2 draft, stage 1: conv and selector lattice verified
+
+Read the graph out of upstream `06e5baa97` (`src/models/dflash.cpp`,
+`dflash2.cpp`, `common/speculative.cpp`) and confirmed the metadata and tensor
+shapes against the published `maternion/Inkling-2-Mini-DFlash2-GGUF` Q8_0
+(`fb1401ea...`): 5 blocks, hidden 2304, 32x128 heads, 8 KV heads, FFN 6912,
+non-causal, block 8, conv kernel 2 in groups of 16, window 2048, selector rank
+256 over top-16, softcap **after** the correction term, taps `[5, 23, 41, 48]`.
+Full spec in `docs/15`.
+
+Two passes per round: inject one K/V row per layer from `fc` over the four
+target features, then run the 8-position noise block `[id_last, MASK x 7]` with
+the target's token embedding, token norm and F16 head. Residuals are added
+after the side-1 convolution; the block never reaches past its own start.
+
+Landed `src/shaders/inkling2_dflash2.metal` + `src/inkling2/dflash2.rs` with
+`[D2]` in `llama-sinks TARGET.gguf --ink2-dflash2-selftest DRAFT.gguf`:
+`df2_conv` 1.192e-7 on both sides against the closed form on real
+`conv_base`, and `df2_selector` 2.146e-6 against a CPU Q8_0 dequant. Both ok.
+
+Two bugs worth remembering:
+
+- A `[[threadgroup(0)]]`-declared buffer is **not** allocated by
+  `dispatch_thread_groups`; without `set_threadgroup_memory_length` it reads
+  garbage (the selector scored 1.488 off). Use a static `threadgroup` array.
+- Two simdgroups sharing one condition buffer race when they walk different
+  predecessor candidates. Give each its own slice.
+
+Remaining for a usable drafter: the five-layer block forward, the shared head
+and the lattice walk. Then the acceptance gate: depth 3 should accept in the
+70-90% range the reference shows (82/89 at depth 7), and greedy output must
+stay identical because the target still verifies every token.
+
+### E41. DFlash 2 draft ported end to end — it runs, but acceptance is 0%
+
+`--dflash2 DRAFT.gguf` now loads the sidecar, captures the four target taps,
+injects target-feature K/V for every committed row, runs the five block layers
+and the lattice walk, and proposes. `Draft2` owns: conv, selector, rope
+(base 10000, against the target's 1e6), block attention (32 q / 8 kv, ratio 4),
+SwiGLU over 6912, and a greedy top-16.
+
+**Result: 0/183 accepted.** Greedy output is still bit-exact
+(`greedy_match=true`) because the target verifies every proposal, so nothing
+is dangerous — the drafter is simply useless so far, and LoopSpec reports
+0.30x.
+
+Linear algebra bugs found and fixed on the way in, all real:
+
+- `commit_kv` projects up to a full chunk of rows; `g`/`k`/`v` were sized for
+  eight, so a 512-row prefill wrote ~50x past the end and corrupted neighbours.
+  The symptom was `-inf` logits from round two onward.
+- The injected K/V is per **committed token**, not just the anchor. Injecting
+  only the anchor left the draft cache zeroed for positions 0..56.
+- The draft's RoPE base is 10000; the shared rope kernel hardcoded the
+  target's 1e6. Now a kernel argument.
+
+Debugging narrowed it to the block forward, not the selector:
+
+- `INK2_DF2_DEBUG=1` prints each position's candidate ids, logits and pick.
+  At the first round all four positions rank the *same* token (id 13) first
+  with logits within 0.08 of each other, and the true continuation is not in
+  the top-16 at all.
+- `INK2_DF2_NOCONV=1` (bypass both convs) leaves that ranking unchanged, so
+  the convolution is not the cause.
+- The selector is the one piece verified against a closed form, but `[D2]`
+  compares it against *this* reading of the reference formula, so a matching
+  error would be invisible. Re-derive `score[k][j]` layout from
+  `ggml_mul_mat(successor, cond)` if the forward turns out correct.
+
+Next, in order: dump llama.cpp's own `dflash2_lattice` / logits for one block
+through `cb(...)` and diff against ours position by position — that separates
+"forward is wrong" from "selector is wrong" in one step, which guessing
+cannot.
+
+### E42. DFlash 2 deleted and rewritten — correct proposals and first speedup (2026-12-14)
+
+Replaced `src/inkling2/dflash2.rs` and
+`src/shaders/inkling2_dflash2.metal` from the upstream graph instead of
+continuing to patch E41. Four independent correctness bugs remained after the
+early buffer fixes:
+
+1. Injection omitted the RMS norm with `enc.output_norm.weight` after `fc`.
+2. SwiGLU dispatched `FF*n` **threadgroups** of 256 threads, not
+   `ceil(FF*n/256)` groups: a 256x out-of-bounds read/write.
+3. Selector predecessor rows for positions >=2 were copied from the zeroed
+   `pred` buffer itself rather than `cand`, so those positions conditioned on
+   token 0.
+4. `ink2_verify_head` only computes four token columns. Calling it with eight
+   rows read `val[4..]` out of bounds and made every round reject after the
+   first few good proposals. Chunk the shared head by four rows.
+
+Also fixed: single-predecessor selector synchronization now uses
+`simdgroup_barrier` (a threadgroup barrier was divergent when only simdgroup 0
+entered), top-k ties select the lowest token id, SwiGLU has an explicit bounds
+check, SWA begin is per query position, and `--with-lookup` no longer routes
+DFlash 2 through the sidecar-free self-draft policy.
+
+`[D2]` is now an asserting real-weight suite: feature gather + fc + encoder
+norm 9.298e-6, conv 1.192e-7, QK norm + RoPE 1.729e-6, attention 1.490e-7,
+bounded SwiGLU sentinel intact, top-16 exact, selector 2.146e-6, and 8-row
+shared-head CPU crosscheck 3.576e-7. An independent source review found no
+other upstream math, Metal dispatch, allocation, or partial-commit mismatch.
+All 75 Rust tests pass.
+
+Corrected 32-token code run: **27/27 accepted (100%)**, zero rejects,
+greedy match, **20.96 vs 16.42 plain steps/s (1.277x)**. The 96-token request
+stopped at EOS after 80 tokens: **70/70 accepted (100%)**, zero rejects,
+greedy match, **23.30 vs 17.93 plain steps/s (1.299x)**. DFlash 2 remains
+opt-in. Draft execution is now the performance bottleneck; correctness no
+longer is.

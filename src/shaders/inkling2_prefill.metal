@@ -75,7 +75,7 @@ kernel void ink2_prefill_conv(
 // heads. Decode uses one group per query head to keep enough work in flight.
 // The new rows are staged in their cache representation until all queries
 // finish, since a later ring write can overwrite an earlier query's history.
-template <uint Heads>
+template <uint Heads, uint Splits>
 kernel void ink2_causal(
     device const float *q [[buffer(0)]],
     device const float *old_k [[buffer(1)]],
@@ -90,7 +90,7 @@ kernel void ink2_causal(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint head = tg.x * Heads, token = tg.y, pos = pos0 + token;
+    const uint head = (tg.x / Splits) * Heads, token = tg.y, pos = pos0 + token;
     const uint qoff = (token * N_HEAD + head) * HEAD_DIM + lane * 4;
     const uint koff = (head / (N_HEAD / N_HEAD_KV)) * HEAD_DIM + lane * 4;
     float4 query[Heads], acc[Heads];
@@ -103,7 +103,10 @@ kernel void ink2_causal(
     }
     device const float *bias = table + (token * N_HEAD + head) * (EXTENT + 1);
     const uint start = window && pos + 1 > window ? pos + 1 - window : 0;
-    for (uint p = start; p <= pos; ++p) {
+    const uint span = (pos + 1 - start + Splits - 1) / Splits;
+    const uint begin = start + (tg.x % Splits) * span;
+    const uint end = min(pos + 1, begin + span);
+    for (uint p = begin; p < end; ++p) {
         bool staged = p >= pos0;
         uint row = staged ? p - pos0 : (window ? p % cap : p);
         uint offset = row * KV_DIM + koff;
@@ -120,6 +123,14 @@ kernel void ink2_causal(
             max_score[h] = next_max;
         }
     }
+    // Verification uses the decode merge with (token, head) flattened.
+    // Store raw partials; only the merge may add the sink.
+    if (Splits > 1) {
+        device float *dst = out + ((token*N_HEAD + head)*Splits + tg.x%Splits) * (4 + HEAD_DIM);
+        if (lane == 0) { dst[0] = max_score[0]; dst[1] = denominator[0]; }
+        *(device float4 *)(dst + 4 + lane*4) = acc[0];
+        return;
+    }
     // Apply the sink after accumulating KV, as in the decode kernel.
     for (uint h = 0; h < Heads; ++h) {
         float with_sink = max(max_score[h], 0.0f);
@@ -129,8 +140,9 @@ kernel void ink2_causal(
     }
 }
 
-template [[host_name("ink2_prefill_attn")]] kernel decltype(ink2_causal<1>) ink2_causal<1>;
-template [[host_name("ink2_prefill_gqa")]] kernel decltype(ink2_causal<3>) ink2_causal<3>;
+template [[host_name("ink2_prefill_attn")]] kernel decltype(ink2_causal<1,1>) ink2_causal<1,1>;
+template [[host_name("ink2_prefill_gqa")]] kernel decltype(ink2_causal<3,1>) ink2_causal<3,1>;
+template [[host_name("ink2_verify_split")]] kernel decltype(ink2_causal<1,8>) ink2_causal<1,8>;
 
 kernel void ink2_prefill_commit_kv(
     device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],

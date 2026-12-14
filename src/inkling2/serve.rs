@@ -138,7 +138,7 @@ struct Job {
 
 // Checkpoint at the prompt boundary. Full-attention rows are append-only.
 // Save the convolution history and only the SWA rows generation can evict.
-struct Prefix {
+pub(super) struct Prefix {
     tokens: Vec<u32>,
     next: u32,
     // Only tokens actually forwarded after the checkpoint are in live KV
@@ -148,7 +148,7 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn capture(m: &Inkling2GpuModel, tokens: Vec<u32>, next: u32, steps: usize) -> Self {
+    pub(super) fn capture(m: &Inkling2GpuModel, tokens: Vec<u32>, next: u32, steps: usize) -> Self {
         let mut saved = Vec::new();
         let mut save = |buf: &metal::Buffer, offset: usize, len: usize| {
             if len == 0 {
@@ -186,7 +186,7 @@ impl Prefix {
         }
     }
 
-    fn restore(self, m: &mut Inkling2GpuModel) {
+    pub(super) fn restore(self, m: &mut Inkling2GpuModel) {
         for (buf, offset, bytes) in self.saved {
             // The worker exclusively owns these buffers; no GPU work is in flight.
             unsafe {

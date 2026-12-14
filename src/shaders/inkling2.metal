@@ -2993,6 +2993,8 @@ kernel void name(                                                               
     const uint n_groups = nb * GROUPS;                                                   \
     const uint row_blocks = (N_FF + GATE_ROWS - 1) / GATE_ROWS;                                       \
     uint e = tg / row_blocks;                                                            \
+    /* Verify flattens (token, router slot); decode only uses slots 0..7. */              \
+    x += (e / N_TOPK) * N_EMBD;                                                         \
     uint row0 = (tg % row_blocks) * GATE_ROWS;                                                 \
     if (row0 >= N_FF) return;                                                            \
     device const uchar *eb = blob + (size_t)ids[e] * 2 * N_FF * nb * BLK_BYTES;           \
@@ -3071,6 +3073,90 @@ MOE_GATE_UP_R16(ink2_gu16_iq2_xs, dequant_iq2_xs, 256, 74, 16)
 MOE_GATE_UP_R16(ink2_gu16_iq2_s, dequant_iq2_s, 256, 82, 16)
 MOE_DOWN_R16(ink2_dn16_q2_0, dequant_q2_0, 64, 18, 4)
 MOE_DOWN_R16(ink2_dn16_nvfp4, dequant_nvfp4, 64, 36, 4)
+
+// Expert reuse across the rows of a short verify. One SIMD group ballots which
+// picks of the launched expert it covers (up to 64 picks, i.e. eight rows of
+// top-8); the first pick of each run computes every pick of that run, so the
+// expert's weights are decoded once. Results scatter back to the original
+// pick slots, so the caller's weighted reduction is unchanged.
+template<uint Bytes, uint Count>
+inline void verify_expert(device const uchar *blob, device const float *x,
+                          device float *out, thread const uint *pick, uint row,
+                          uint lane, float scale) {
+    constexpr bool gate = Bytes >= 50;
+    constexpr uint K = gate ? N_EMBD : N_FF;
+    constexpr uint rows = gate ? 4 : 8;
+    constexpr uint groups = gate ? 16 : 4;
+    constexpr uint blocks = K / (groups * 16);
+    float acc[Count][8] = {};
+    for (uint ig = lane; ig < K / 16; ig += 32) {
+        float4x4 a[Count];
+        for (uint i = 0; i < Count; ++i) {
+            uint token = gate ? pick[i] / N_TOPK : pick[i];
+            a[i] = *(device const float4x4 *)(x + token * K + ig * 16);
+        }
+        for (uint r = 0; r < 8; ++r) {
+            uint wr = row + r % rows + (r / rows) * N_FF;
+            device const uchar *b = blob + (wr * blocks + ig / groups) * Bytes;
+            uint il = ig % groups;
+            float4x4 w;
+            if (Bytes == 50) dequant_iq1_s(b, il, w);
+            if (Bytes == 66) dequant_iq2_xxs(b, il, w);
+            if (Bytes == 74) dequant_iq2_xs(b, il, w);
+            if (Bytes == 82) dequant_iq2_s(b, il, w);
+            if (Bytes == 18) dequant_q2_0(b, il, w);
+            if (Bytes == 36) dequant_nvfp4(b, il, w);
+            for (uint i = 0; i < Count; ++i) {
+                acc[i][r] += dot(w[0], a[i][0]) + dot(w[1], a[i][1])
+                           + dot(w[2], a[i][2]) + dot(w[3], a[i][3]);
+            }
+        }
+    }
+    for (uint i = 0; i < Count; ++i) {
+        for (uint r = 0; r < rows; ++r) {
+            float v = scale * simd_sum(acc[i][r]);
+            if (gate) v = situ(v, scale * simd_sum(acc[i][r + 4]));
+            if (lane == 0) out[pick[i] * (gate ? N_FF : N_EMBD) + row + r] = v;
+        }
+    }
+}
+
+#define VERIFY_EXPERT(NAME, BYTES) \
+kernel void NAME(device const uchar *blob [[buffer(0)]], device const float *x [[buffer(1)]], \
+                 device const uint *ids [[buffer(2)]], device const float *scales [[buffer(3)]], \
+                 device float *out [[buffer(4)]], constant uint &picks [[buffer(5)]], \
+                 uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) { \
+    constexpr bool gate = BYTES >= 50; \
+    uint id = ids[tg.y]; \
+    uint lo = simd_sum(lane < picks && ids[lane] == id ? 1u << lane : 0u); \
+    uint hi = picks > 32 \
+        ? simd_sum(lane + 32 < picks && ids[lane + 32] == id ? 1u << lane : 0u) : 0u; \
+    if ((lo | hi) == 0) return; \
+    if ((lo ? ctz(lo) : 32 + ctz(hi)) != tg.y) return; \
+    /* A row picks each expert at most once, so eight rows bound the run. */ \
+    uint mine[8]; \
+    uint n = 0; \
+    for (uint m = lo; m && n < 8; m &= m - 1) mine[n++] = ctz(m); \
+    for (uint m = hi; m && n < 8; m &= m - 1) mine[n++] = 32 + ctz(m); \
+    blob += id * (gate ? 2 * N_FF * (N_EMBD / 256) : N_EMBD * (N_FF / 64)) * BYTES; \
+    uint row = tg.x * (gate ? 4 : 8); \
+    float sc = scales[id]; \
+    for (uint c = 0; c < n; c += 4) { \
+        switch (min(4u, n - c)) { \
+            case 1: verify_expert<BYTES,1>(blob,x,out,mine+c,row,lane,sc); break; \
+            case 2: verify_expert<BYTES,2>(blob,x,out,mine+c,row,lane,sc); break; \
+            case 3: verify_expert<BYTES,3>(blob,x,out,mine+c,row,lane,sc); break; \
+            default: verify_expert<BYTES,4>(blob,x,out,mine+c,row,lane,sc); break; \
+        } \
+    } \
+}
+VERIFY_EXPERT(ink2_reuse_iq1_s, 50)
+VERIFY_EXPERT(ink2_reuse_iq2_xxs, 66)
+VERIFY_EXPERT(ink2_reuse_iq2_xs, 74)
+VERIFY_EXPERT(ink2_reuse_iq2_s, 82)
+VERIFY_EXPERT(ink2_reuse_q2_0, 18)
+VERIFY_EXPERT(ink2_reuse_nvfp4, 36)
+#undef VERIFY_EXPERT
 
 // Row-batched experts: NR8 output rows per threadgroup, activations in
 // registers. grid: (ceil(rows / 8),) per expert.  8 experts are dispatched in
@@ -3234,11 +3320,25 @@ kernel void ink2_moe_reduce(
     device const float *wts [[buffer(1)]],        // [8]
     device float *out [[buffer(2)]],              // [2304]
     constant uint &n [[buffer(3)]],
+    constant uint &experts [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
     float a = 0.0f;
-    for (uint e = 0; e < N_TOPK; ++e) a += wts[e] * per_expert[(size_t)e * n + i];
+    if (experts == N_TOPK) {
+        for (uint e = 0; e < N_TOPK; ++e) a += wts[e] * per_expert[(size_t)e * n + i];
+    } else {
+        // Draft only: preserve the router's total scale over the retained slots.
+        float kept = 0, total = 0;
+        for (uint e = 0; e < N_TOPK; ++e) {
+            total += wts[e];
+            if (e < experts) {
+                kept += wts[e];
+                a += wts[e] * per_expert[(size_t)e * n + i];
+            }
+        }
+        a *= total / max(kept, 1e-20f);
+    }
     out[i] = a;
 }
 
@@ -3835,6 +3935,126 @@ static inline void deq32_iq3_xxs(device const uchar *blk, uint c, thread float *
             float v2 = db * (float)b2[u] * ((signs & kmask_iq2xs[u + 4]) ? -1.0f : 1.0f);
             out[l * 8 + u + 0] = v1;
             out[l * 8 + u + 4] = v2;
+        }
+    }
+}
+
+// Verification: one SIMD group per output row and four token columns. Each
+// lane unpacks its weight chunk once and keeps it in registers across dots.
+// Unlike a 64x32 MMA tile this has no barriers or idle output-row groups.
+#define VERIFY_MV(name, DEQ, ELEMS, BYTES)                                              \
+kernel void name(device const uchar *w [[buffer(0)]],                                   \
+                 device const float *x [[buffer(1)]],                                   \
+                 device float *y [[buffer(2)]],                                         \
+                 constant uint &k [[buffer(3)]],                                        \
+                 constant uint &rows [[buffer(4)]],                                     \
+                 constant uint &tokens [[buffer(5)]],                                   \
+                 uint2 group [[threadgroup_position_in_grid]],                          \
+                 uint lane [[thread_index_in_simdgroup]]) {                             \
+    const uint first = 4 * group.y;                                                     \
+    const uint count = min(4u, tokens - first);                                         \
+    const uint blocks = k / ELEMS;                                                      \
+    float acc[4] = {0, 0, 0, 0};                                                       \
+    for (uint i = lane; i < k / 32; i += 32) {                                         \
+        float weights[32];                                                              \
+        DEQ(w + ((size_t)group.x * blocks + i / (ELEMS/32)) * BYTES,                    \
+            i % (ELEMS/32), weights);                                                   \
+        for (uint t = 0; t < 4; ++t) {                                                  \
+            if (t >= count) break;                                                      \
+            device const float4 *v = (device const float4 *)(x + (first+t)*k + i*32);    \
+            float sum = 0;                                                              \
+            for (uint j = 0; j < 8; ++j) {                                              \
+                const uint u = j * 4;                                                   \
+                sum += dot(float4(weights[u], weights[u+1], weights[u+2], weights[u+3]), v[j]); \
+            }                                                                           \
+            acc[t] += sum;                                                              \
+        }                                                                               \
+    }                                                                                   \
+    for (uint t = 0; t < count; ++t) {                                                  \
+        float sum = simd_sum(acc[t]);                                                   \
+        if (lane == 0) y[(first+t)*rows + group.x] = sum;                               \
+    }                                                                                   \
+}
+
+// Eight token columns per threadgroup. A 5-8 row verify otherwise walks every
+// weight row twice (once per four-token group) for no extra parallelism, since
+// the grid already has one threadgroup per output row.
+#define VERIFY_MV_T8(name, DEQ, ELEMS, BYTES)                                           \
+kernel void name(device const uchar *w [[buffer(0)]],                                   \
+                 device const float *x [[buffer(1)]],                                   \
+                 device float *y [[buffer(2)]],                                         \
+                 constant uint &k [[buffer(3)]],                                        \
+                 constant uint &rows [[buffer(4)]],                                     \
+                 constant uint &tokens [[buffer(5)]],                                   \
+                 uint2 group [[threadgroup_position_in_grid]],                          \
+                 uint lane [[thread_index_in_simdgroup]]) {                             \
+    const uint first = 8 * group.y;                                                     \
+    const uint count = min(8u, tokens - first);                                         \
+    const uint blocks = k / ELEMS;                                                      \
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};                                           \
+    for (uint i = lane; i < k / 32; i += 32) {                                         \
+        float weights[32];                                                              \
+        DEQ(w + ((size_t)group.x * blocks + i / (ELEMS/32)) * BYTES,                    \
+            i % (ELEMS/32), weights);                                                   \
+        for (uint t = 0; t < count; ++t) {                                              \
+            device const float4 *v = (device const float4 *)(x + (first+t)*k + i*32);    \
+            float sum = 0;                                                              \
+            for (uint j = 0; j < 8; ++j) {                                              \
+                const uint u = j * 4;                                                   \
+                sum += dot(float4(weights[u], weights[u+1], weights[u+2], weights[u+3]), v[j]); \
+            }                                                                           \
+            acc[t] += sum;                                                              \
+        }                                                                               \
+    }                                                                                   \
+    for (uint t = 0; t < count; ++t) {                                                  \
+        float sum = simd_sum(acc[t]);                                                   \
+        if (lane == 0) y[(first+t)*rows + group.x] = sum;                               \
+    }                                                                                   \
+}
+
+VERIFY_MV_T8(ink2_verify8_f32, deq32_f32, 32, 128)
+VERIFY_MV_T8(ink2_verify8_f16, deq32_f16, 32, 64)
+VERIFY_MV_T8(ink2_verify8_bf16, deq32_bf16, 32, 64)
+VERIFY_MV_T8(ink2_verify8_q8_0, deq32_q8_0, 32, 34)
+VERIFY_MV_T8(ink2_verify8_q4_k, deq32_q4_k, 256, 144)
+VERIFY_MV_T8(ink2_verify8_q5_k, deq32_q5_k, 256, 176)
+VERIFY_MV_T8(ink2_verify8_q6_k, deq32_q6_k, 256, 210)
+VERIFY_MV_T8(ink2_verify8_iq3_xxs, deq32_iq3_xxs, 256, 98)
+VERIFY_MV(ink2_verify_f32, deq32_f32, 32, 128)
+VERIFY_MV(ink2_verify_f16, deq32_f16, 32, 64)
+VERIFY_MV(ink2_verify_bf16, deq32_bf16, 32, 64)
+VERIFY_MV(ink2_verify_q8_0, deq32_q8_0, 32, 34)
+VERIFY_MV(ink2_verify_q4_k, deq32_q4_k, 256, 144)
+VERIFY_MV(ink2_verify_q5_k, deq32_q5_k, 256, 176)
+VERIFY_MV(ink2_verify_q6_k, deq32_q6_k, 256, 210)
+VERIFY_MV(ink2_verify_iq3_xxs, deq32_iq3_xxs, 256, 98)
+
+// The vocabulary projection is large enough to reuse each activation across
+// four output rows as well as each weight across four tokens. No shared memory.
+kernel void ink2_verify_head(device const half4 *w [[buffer(0)]],
+                            device const float4 *x [[buffer(1)]],
+                            device float *y [[buffer(2)]],
+                            constant uint &rows [[buffer(3)]],
+                            constant uint &tokens [[buffer(4)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint first = 4 * group;
+    const uint k = N_EMBD / 4;
+    float4 acc[4] = {};
+    for (uint i = lane; i < k; i += 32) {
+        const float4 a = x[i];
+        const float4 b = x[k+i];
+        const float4 c = x[2*k+i];
+        const float4 d = x[3*k+i];
+        for (uint r = 0; r < 4; ++r) {
+            float4 v = float4(w[min(first+r, rows-1)*k+i]);
+            acc[r] += float4(dot(v,a), dot(v,b), dot(v,c), dot(v,d));
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        float4 val = simd_sum(acc[r]);
+        if (lane == 0 && first+r < rows) {
+            for (uint t = 0; t < tokens; ++t) y[t*rows+first+r] = val[t];
         }
     }
 }

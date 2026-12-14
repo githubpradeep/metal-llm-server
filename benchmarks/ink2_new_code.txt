@@ -1,0 +1,1 @@
+Write a Python function that returns the length of the longest substring without repeating characters in a string. Use a sliding window and a dictionary of last seen indices. Return only the function in a Python code block.

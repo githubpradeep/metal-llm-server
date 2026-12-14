@@ -452,6 +452,7 @@ Client  →  axum OpenAI API  →  scheduler / KV pool
 | A4B MoE deep dive | [`docs/09_gemma4_moe.md`](docs/09_gemma4_moe.md) |
 | Inkling 2 Mini perf notes | [`docs/11_inkling2_perf.md`](docs/11_inkling2_perf.md) |
 | Inkling 2 Mini parity plan (vs llama.cpp) | [`docs/12_inkling2_parity_plan.md`](docs/12_inkling2_parity_plan.md) |
+| Inkling 2 Mini LoopSpec and DSpark benchmarks | [Run the native Metal drafter](docs/14_inkling2_inference_research.md#native-dspark-q8_0-drafter) |
 
 ---
 

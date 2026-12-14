@@ -1009,6 +1009,7 @@ impl InkMetal {
         ids: &Buffer,
         scales: &Buffer,
         h: &Buffer,
+        experts: u32,
     ) {
                 let pipe = match gate_up.ty {
             ggml_type::IQ1_S => &self.gu16_iq1_s,
@@ -1025,7 +1026,7 @@ impl InkMetal {
         enc.set_buffer(4, Some(h), 0);
         // Four gate/up pairs per SIMD group (eight accumulators).
         let tg = MTLSize {
-            width: 8 * 1152 / 4,
+            width: experts as u64 * 1152 / 4,
             height: 1,
             depth: 1,
         };
@@ -1042,6 +1043,7 @@ impl InkMetal {
         ids: &Buffer,
         scales: &Buffer,
         out: &Buffer,
+        experts: u32,
     ) {
                 let pipe = match down.ty {
             ggml_type::Q2_0 => &self.dn16_q2_0,
@@ -1055,7 +1057,7 @@ impl InkMetal {
         enc.set_buffer(3, Some(scales), 0);
         enc.set_buffer(4, Some(out), 0);
         let tg = MTLSize {
-            width: 8 * 2304 / 8,
+            width: experts as u64 * 2304 / 8,
             height: 1,
             depth: 1,
         };
@@ -1189,12 +1191,14 @@ impl InkMetal {
         wts: &Buffer,
         out: &Buffer,
         n: u32,
+        experts: u32,
     ) {
                 enc.set_compute_pipeline_state(&self.moe_reduce);
         enc.set_buffer(0, Some(per_expert), 0);
         enc.set_buffer(1, Some(wts), 0);
         enc.set_buffer(2, Some(out), 0);
         enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &experts as *const u32 as *const _);
         let tg = MTLSize {
             width: (n as u64 + 255) / 256,
             height: 1,
@@ -1221,9 +1225,14 @@ impl InkMetal {
     }
 
     pub fn encode_argmax(&self, enc: &ComputeCommandEncoderRef, logits: &Buffer, out: &Buffer, n: u32) {
+        self.encode_argmax_at(enc, logits, 0, out, 0, n)
+    }
+
+    pub(super) fn encode_argmax_at(&self, enc: &ComputeCommandEncoderRef,
+        logits: &Buffer, logits_off: u64, out: &Buffer, out_off: u64, n: u32) {
         enc.set_compute_pipeline_state(&self.argmax);
-        enc.set_buffer(0, Some(logits), 0);
-        enc.set_buffer(1, Some(out), 0);
+        enc.set_buffer(0, Some(logits), logits_off);
+        enc.set_buffer(1, Some(out), out_off);
         enc.set_bytes(2, 4, &n as *const u32 as *const _);
         let tg = MTLSize { width: 1, height: 1, depth: 1 };
         let th = MTLSize { width: 512, height: 1, depth: 1 };

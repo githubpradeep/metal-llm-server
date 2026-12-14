@@ -62,6 +62,7 @@ fn layer_step(
     pos: u32,
     defer_moe: bool,
     prepped: bool,
+    experts: u32,
 ) {
     let phys = m.cfg.slot_phys[slot];
     let full = m.cfg.slot_full_attn[slot];
@@ -297,9 +298,9 @@ fn layer_step(
             } else {
                 let gu_scale = layer.gate_up_scale.as_ref().unwrap_or(&metal.ones_128);
                 let dn_scale = layer.down_scale.as_ref().unwrap_or(&metal.ones_128);
-                metal.encode_moe_gate_up(enc, &layer.gate_up, &sc.ffn_normed, &sc.router_ids, gu_scale, &sc.h);
-                metal.encode_moe_down(enc, &layer.down, &sc.h, &sc.router_ids, dn_scale, &sc.per_expert);
-                metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD);
+                metal.encode_moe_gate_up(enc, &layer.gate_up, &sc.ffn_normed, &sc.router_ids, gu_scale, &sc.h, experts);
+                metal.encode_moe_down(enc, &layer.down, &sc.h, &sc.router_ids, dn_scale, &sc.per_expert, experts);
+                metal.encode_moe_reduce(enc, &sc.per_expert, &sc.router_wts, &sc.ffn_out, N_EMBD, experts);
             }
             if !m.ablate_conv {
                 metal.encode_conv(enc, &sc.ffn_out, 0, &layer.ffn_post_conv, None, conv_state, &sc.ffn_conv, m.cfg.n_embd, m.cfg.conv_ffn_post(), post_scale);
@@ -430,10 +431,29 @@ fn encode_messages(enc: &ComputeCommandEncoderRef, m: &mut Inkling2GpuModel, phy
 pub fn forward_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) -> u32 {
     // The server worker has no Cocoa event loop to drain temporary command
     // buffers and encoders. Their GPU work is complete at the chunk boundary.
-    metal::objc::rc::autoreleasepool(|| execute_chunk(m, tokens, want_logits))
+    metal::objc::rc::autoreleasepool(|| execute_chunk(m, tokens, want_logits, m.cfg.loop_count, 8, None))
 }
 
-fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) -> u32 {
+/// Only run against a checkpoint: skipped visits do not advance their caches.
+pub(super) fn draft(m: &mut Inkling2GpuModel, token: u32, passes: usize, experts: u32) -> u32 {
+    assert!((1..=m.cfg.loop_count).contains(&passes) && (1..=8).contains(&experts));
+    metal::objc::rc::autoreleasepool(|| execute_chunk(m, &[token], true, passes, experts, None))
+}
+
+pub(super) fn verify(m: &mut Inkling2GpuModel, tokens: &[u32], journal: &super::prefill::Journal) -> Vec<u32> {
+    assert!(tokens.len() >= 2);
+    metal::objc::rc::autoreleasepool(|| {
+        let ids = m.metal.new_buffer_f32(tokens.len());
+        execute_chunk(m, tokens, true, m.cfg.loop_count, 8, Some((&ids, journal)));
+        // One 32-bit argmax per row, read only after the command buffer completes.
+        let rows = unsafe { std::slice::from_raw_parts(ids.contents().cast::<u32>(), tokens.len()) };
+        assert!(rows.iter().all(|&id| (id as usize) < m.cfg.vocab_unpadded));
+        rows.to_vec()
+    })
+}
+
+fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool,
+                 passes: usize, experts: u32, rows: Option<(&metal::Buffer, &super::prefill::Journal)>) -> u32 {
     assert!(!tokens.is_empty() && tokens.len() <= CHUNK);
     let n = tokens.len();
     let metal = m.metal.clone();
@@ -449,13 +469,25 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
         m.ablate_attn, m.ablate_moe, m.ablate_proj, m.ablate_ffn, m.ablate_ctrl,
         m.ablate_conv, m.ablate_mix, m.ablate_router,
     ].into_iter().all(|ablate| !ablate);
+    assert!(rows.is_none() || full_batch, "verification requires batched prefill without ablations");
     let batch_swa_only = std::env::var("INK2_BATCH_DENSE").as_deref() == Ok("2");
     let batch_dense = m.batch_dense && n > 1;
     // Only the legacy grouped kernel has a fixed per-expert bucket.
     let grouped = m.moe_gemm && n > 1 && n <= MAXT as usize;
-    let visit = |m: &mut Inkling2GpuModel, slot, ip, pass| {
+    let mut visit_index = 0;
+    let mut visit = |m: &mut Inkling2GpuModel, slot, ip, pass| {
+        if m.dspark.is_some() || m.dflash2.is_some() {
+            // Features are indexed by chronological visit, not by KV slot.
+            if let Some(draft) = &m.dspark {
+                draft.capture(enc, m, visit_index, n as u32);
+            }
+            if let Some(draft) = &m.dflash2 {
+                draft.capture(enc, m, visit_index, n as u32);
+            }
+            visit_index += 1;
+        }
         if full_batch {
-            super::prefill::layer(enc, m, slot, ip, pass, pos0, n);
+            super::prefill::layer(enc, m, slot, ip, pass, pos0, n, rows.map(|(_, journal)| journal));
             return;
         }
         let prep = pass == 0 && batch_dense && (!batch_swa_only || !m.cfg.slot_full_attn[slot]);
@@ -466,7 +498,7 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
             if pass != 0 {
                 encode_messages(enc, m, ip, t);
             }
-            layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, grouped, prep);
+            layer_step(enc, m, slot, ip, pass, t, pos0 + t as u32, grouped, prep, experts);
         }
         if grouped {
             layer_moe_chunk(enc, m, slot, n);
@@ -485,7 +517,7 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
         visit(m, ip, ip, 0);
     }
 
-    for pass in 1..m.cfg.loop_count {
+    for pass in 1..passes {
         // The previous pass provides a block input and the final residual.
         if full_batch {
             super::prefill::save_bank(enc, m, n);
@@ -508,7 +540,22 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
         visit(m, ip, ip, 0);
     }
 
-    m.pos += n as u32;
+    if let Some(draft) = &m.dspark {
+        draft.capture_output(enc, m, n as u32);
+        // Verification defers injection until the accepted prefix is known.
+        if rows.is_none() {
+            draft.inject(enc, m, pos0, n as u32);
+        }
+    }
+    if let Some(draft) = &m.dflash2 {
+        draft.capture_output(enc, m, n as u32);
+        if rows.is_none() {
+            draft.commit_kv(enc, m, pos0, n as u32);
+        }
+    }
+    if rows.is_none() {
+        m.pos += n as u32;
+    }
 
     if !want_logits {
         enc.end_encoding();
@@ -517,8 +564,36 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
         return 0;
     }
 
-    // output mix over the blocks of the last token + final norm + lm head
-    let last = n - 1;
+    // Ordinary prefill needs only the last row; verification needs every row.
+    if let Some((ids, journal)) = rows {
+        if journal.fast {
+            for _ in 0..if journal.replay == Some("head") { 3 } else { 1 } {
+                super::prefill::verify_head(enc, m, n, ids);
+            }
+        } else {
+            for row in 0..n {
+                encode_head(enc, m, row);
+                metal.encode_copy(enc, &m.out_token_buf, 0, ids, row as u64 * 4, 1);
+            }
+        }
+    } else {
+        encode_head(enc, m, n - 1);
+    }
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+
+    if rows.is_some() {
+        assert!(cb.status() == metal::MTLCommandBufferStatus::Completed);
+        return 0; // verification reads the per-row output instead
+    }
+    let t = unsafe { *m.out_token_buf.contents().cast::<i32>() };
+    // An ablation can leave every logit NaN and hence argmax = -1.
+    if t < 0 || t as usize >= m.cfg.vocab_unpadded { 0 } else { t as u32 }
+}
+
+fn encode_head(enc: &ComputeCommandEncoderRef, m: &Inkling2GpuModel, last: usize) {
+    let metal = &m.metal;
     metal.encode_mix(
         enc,
         &m.scratch.blocks_chunk,
@@ -543,18 +618,6 @@ fn execute_chunk(m: &mut Inkling2GpuModel, tokens: &[u32], want_logits: bool) ->
         metal.encode_logit_softcap(enc, &m.scratch.logits, m.cfg.vocab_unpadded as u32, m.cfg.final_logit_softcapping);
     }
     metal.encode_argmax(enc, &m.scratch.logits, &m.out_token_buf, m.cfg.vocab_unpadded as u32);
-    enc.end_encoding();
-    cb.commit();
-    cb.wait_until_completed();
-
-    let p = m.out_token_buf.contents() as *const i32;
-    // argmax returns -1 if every logit is NaN; never index the embedding OOB
-    let t = unsafe { *p };
-    if t < 0 || t as usize >= m.cfg.vocab_unpadded {
-        0
-    } else {
-        t as u32
-    }
 }
 
 /// Single-token step (decode).

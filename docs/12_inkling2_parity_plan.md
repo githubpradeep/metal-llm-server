@@ -1,5 +1,7 @@
 # Inkling 2 Mini — Metal engine design and performance gates
 
+Next experiments: [Beyond parity: decode and prefill](13_inkling2_next_perf.md).
+
 ## Default engine (2026-12-13)
 
 ### Reusing an in-flight conversation

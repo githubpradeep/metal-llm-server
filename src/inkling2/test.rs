@@ -205,7 +205,7 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
             let scale_buf = layer.gate_up_scale.clone().unwrap_or_else(|| metal.ones_128.clone());
             let cb = metal.queue.new_command_buffer();
             let enc = metal.new_encoder(cb);
-            metal.encode_moe_gate_up(enc, &layer.gate_up, &x_buf, &ids_buf, &scale_buf, &m.scratch.h);
+            metal.encode_moe_gate_up(enc, &layer.gate_up, &x_buf, &ids_buf, &scale_buf, &m.scratch.h, 8);
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -251,7 +251,7 @@ pub fn check_experts(m: &mut Inkling2GpuModel) -> bool {
             write_f32(&m.scratch.h, &h_all);
             let cb = metal.queue.new_command_buffer();
             let enc = metal.new_encoder(cb);
-            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &ids_buf, &scale_buf, &m.scratch.per_expert);
+            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &ids_buf, &scale_buf, &m.scratch.per_expert, 8);
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -926,6 +926,43 @@ fn check_batched_decode_handoff(m: &mut Inkling2GpuModel) -> bool {
     ok
 }
 
+// Reuse one prompt checkpoint so the test also catches a verifier that
+// accidentally advances convolution history before its prefix is committed.
+fn check_verify_prefix(m: &mut Inkling2GpuModel) -> bool {
+    if m.prefill.is_none() {
+        return true;
+    }
+    use super::forward::{forward_token, prefill_prompt, verify};
+    let text = "def update(items, delta):\n    return [item + delta for item in items]\n".repeat(10);
+    let ids = m.tok.encode(text, false).unwrap();
+    let (prompt, input) = ids.get_ids().split_at(128);
+    let mut journal = super::prefill::Journal::new(m, 9);
+    journal.fast = true;
+    m.reset_state();
+    prefill_prompt(m, prompt);
+    let saved = super::serve::Prefix::capture(m, prompt.to_vec(), 0, 9);
+    let mut expected = Vec::new();
+    let mut after_rejection = Vec::new();
+    for (i, &id) in input[..9].iter().enumerate() {
+        expected.push(forward_token(m, id, true));
+        if i == 2 {
+            after_rejection = read_f32(&m.scratch.logits, m.cfg.vocab_unpadded);
+        }
+    }
+    saved.restore(m);
+    let mut ok = true;
+    for n in [3, 9] {
+        let got = verify(m, &input[..n], &journal);
+        ok &= got == expected[..n] && m.pos == 128;
+    }
+    journal.commit(m, 2);
+    ok &= forward_token(m, input[2], true) == expected[2] && m.pos == 131;
+    let logits = read_f32(&m.scratch.logits, m.cfg.vocab_unpadded);
+    ok &= logits.iter().zip(after_rejection).all(|(a, b)| (a - b).abs() < 0.02);
+    println!("[C3] verify 3/9 rows, commit 2, resume greedy: {}", pass(ok));
+    ok
+}
+
 // ---------------------------------------------------------------------------
 // A9: row-batched norm and mix (the pieces prefill batching needs).
 // Compares the batched kernels against the single-row ones for several rows.
@@ -1174,7 +1211,7 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
             ids_t.copy_from_slice(&plan[t]);
             let cb = metal.queue.new_command_buffer();
             let enc = metal.new_encoder(cb);
-            metal.encode_moe_gate_up(enc, &layer.gate_up, &m.scratch.ffn_normed, &m.scratch.router_ids, &gu_scale, &m.scratch.h);
+            metal.encode_moe_gate_up(enc, &layer.gate_up, &m.scratch.ffn_normed, &m.scratch.router_ids, &gu_scale, &m.scratch.h, 8);
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -1278,7 +1315,7 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
             ids_t.copy_from_slice(&plan[t]);
             let cb = metal.queue.new_command_buffer();
             let enc = metal.new_encoder(cb);
-            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &m.scratch.router_ids, &dn_scale, &m.scratch.per_expert);
+            metal.encode_moe_down(enc, &layer.down, &m.scratch.h, &m.scratch.router_ids, &dn_scale, &m.scratch.per_expert, 8);
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -1327,6 +1364,137 @@ pub fn check_grouped_experts(m: &mut Inkling2GpuModel) -> bool {
                 let sc = layer.down_scale.as_ref().map(|b| read_f32(b, 128)[e]).unwrap_or(1.0);
                 println!("    down worst t{t} slot{slot} expert{e} i{i}: cpu {:.6} per-tok {a:.6} gemm {b:.6}", sc * cpu);
             }
+        }
+    }
+    ok
+}
+
+// Short verifies run one matvec per (token, slot) pick. The reuse kernels
+// decode an expert once for every pick routed to it, which is only valid if
+// each pick still receives exactly its own row. Routing is adversarial here:
+// experts shared by every row, by three rows, and two by all eight.
+pub fn check_expert_reuse(m: &Inkling2GpuModel) -> bool {
+    let metal = m.metal.clone();
+    let p = metal.prefill.as_ref().unwrap();
+    let mut ok = true;
+    for (n, shared) in [(2usize, [7i32, 9]), (3, [7, 9]), (4, [7, 9]), (8, [7, 9])] {
+        let picks = n * 8;
+        // Expert 7 in every row, expert 9 in the first three, then distinct
+        // fillers. A row never repeats an expert, matching the router.
+        let mut plan: Vec<Vec<i32>> = Vec::new();
+        let mut next = 40i32;
+        for t in 0..n {
+            let mut row = vec![7i32];
+            if t < 3 {
+                row.push(9);
+            }
+            while row.len() < 8 {
+                row.push(next);
+                next += 1;
+            }
+            plan.push(row);
+        }
+        assert_eq!((shared[0], shared[1]), (plan[0][0], plan[0][1]));
+        // Expert 9 appears in exactly three rows, so both the pairwise and the
+        // three-pick paths are exercised at every width.
+        assert!(plan.iter().filter(|r| r.contains(&9)).count() == n.min(3));
+        let mut ids = Vec::with_capacity(picks);
+        for row in &plan {
+            ids.extend_from_slice(row);
+        }
+        unsafe {
+            std::slice::from_raw_parts_mut(m.scratch.ids_moe.contents() as *mut i32, picks)
+                .copy_from_slice(&ids);
+        }
+        for il in [0usize, 5, 16] {
+            let layer = &m.layers[il];
+            let gu_scale = layer.gate_up_scale.as_ref().unwrap_or(&metal.ones_128);
+            let dn_scale = layer.down_scale.as_ref().unwrap_or(&metal.ones_128);
+            let up = match layer.gate_up.ty {
+                ggml_type::IQ1_S => 0,
+                ggml_type::IQ2_XXS => 1,
+                ggml_type::IQ2_XS => 2,
+                ggml_type::IQ2_S => 3,
+                ty => panic!("unexpected gate/up type {ty}"),
+            };
+            let down = match layer.down.ty {
+                ggml_type::Q2_0 => 4,
+                ggml_type::NVFP4 => 5,
+                ty => panic!("unexpected down type {ty}"),
+            };
+            let x = lcg_vec(n * N_EMBD, 700 + il as u64);
+            write_f32(&m.scratch.x_moe, &x);
+            let flat_h = {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                metal.encode_moe_gate_up(enc, &layer.gate_up, &m.scratch.x_moe, &m.scratch.ids_moe, gu_scale, &m.scratch.h_moe, picks as u32);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                read_f32(&m.scratch.h_moe, picks * N_FF_CONST)
+            };
+            {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                super::prefill::dispatch(
+                    enc,
+                    &p.reuse[up],
+                    &[&layer.gate_up.buf, &m.scratch.x_moe, &m.scratch.ids_moe, gu_scale, &m.scratch.h_moe],
+                    &[picks as u32],
+                    (N_FF_CONST as u32 / 4, picks as u32),
+                    32,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            }
+            let reuse_h = read_f32(&m.scratch.h_moe, picks * N_FF_CONST);
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for i in 0..picks * N_FF_CONST {
+                let (a, b) = (flat_h[i], reuse_h[i]);
+                assert!(b.is_finite());
+                max_abs = max_abs.max((a - b).abs());
+                max_rel = max_rel.max((a - b).abs() / a.abs().max(1.0));
+            }
+            ok &= report(&format!("reuse gate_up blk.{il} rows {n}"), picks, max_abs, max_rel, 1e-3);
+
+            let h = lcg_vec(picks * N_FF_CONST, 900 + il as u64);
+            write_f32(&m.scratch.h_moe, &h);
+            let flat_o = {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                metal.encode_moe_down(enc, &layer.down, &m.scratch.h_moe, &m.scratch.ids_moe, dn_scale, &m.scratch.out_moe, picks as u32);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                read_f32(&m.scratch.out_moe, picks * N_EMBD)
+            };
+            {
+                let cb = metal.queue.new_command_buffer();
+                let enc = metal.new_encoder(cb);
+                super::prefill::dispatch(
+                    enc,
+                    &p.reuse[down],
+                    &[&layer.down.buf, &m.scratch.h_moe, &m.scratch.ids_moe, dn_scale, &m.scratch.out_moe],
+                    &[picks as u32],
+                    (N_EMBD as u32 / 8, picks as u32),
+                    32,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            }
+            let reuse_o = read_f32(&m.scratch.out_moe, picks * N_EMBD);
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for i in 0..picks * N_EMBD {
+                let (a, b) = (flat_o[i], reuse_o[i]);
+                assert!(b.is_finite());
+                max_abs = max_abs.max((a - b).abs());
+                max_rel = max_rel.max((a - b).abs() / a.abs().max(1.0));
+            }
+            ok &= report(&format!("reuse down blk.{il} rows {n}"), picks, max_abs, max_rel, 1e-3);
         }
     }
     ok
@@ -1617,13 +1785,15 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
     let a14 = check_split_attention(m);
     let a15 = super::prefill::check_ring(m);
     let a5 = check_grouped_experts(m);
+    let a16 = if m.prefill.is_some() { check_expert_reuse(m) } else { true };
     let c1 = check_chunk_equivalence(m);
     let c2 = check_batched_decode_handoff(m);
+    let c3 = check_verify_prefix(m);
     let c0 = check_logits(m);
     let b = check_tokenizer(m);
     let c = check_forward(m, n_gen);
     println!(
-        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} prefill-handoff {} logits {} tokenizer {} forward {} parallel {} attn-split {}",
+        "\nsummary: matvec {} experts {} dense-gemm {} batched {} grouped {} embed/head {} glue {} chunk {} prefill-handoff {} logits {} tokenizer {} forward {} parallel {} attn-split {} reuse {}",
         pass(a1),
         pass(a2),
         pass(a6),
@@ -1637,9 +1807,10 @@ pub fn run_all(m: &mut Inkling2GpuModel, n_gen: usize) -> bool {
         pass(b),
         pass(c),
         pass(a12),
-        pass(a14)
+        pass(a14),
+        pass(a16)
     );
-    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c0 && c1 && c2 && b && c && a12 && a14 && a15
+    a1 && a2 && a6 && a9 && a5 && a3 && a4 && c0 && c1 && c2 && c3 && b && c && a12 && a14 && a15 && a16
 }
 
 fn pass(ok: bool) -> &'static str {

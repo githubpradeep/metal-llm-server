@@ -14,8 +14,12 @@
 //!   Q and the bias features by a log-scaled position factor `tau`.
 
 pub mod config;
+mod dspark;
 pub mod forward;
 pub mod iquant_tables;
+pub mod dselftest;
+pub mod dflash2;
+pub mod loopspec;
 pub mod metal_ctx;
 pub mod model;
 pub mod opbench;

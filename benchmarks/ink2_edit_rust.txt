@@ -1,0 +1,12 @@
+Return the following Rust function in a single fenced Rust code block. Change only the initial value of `total` from 0 to 10. Keep the rest of the function exactly as written. No explanation.
+
+```rust
+fn invoice_total(items: &[(u32, u32)], discount: u32) -> u32 {
+    let mut total = 0;
+    for &(price, quantity) in items {
+        let line_total = price.saturating_mul(quantity);
+        total = total.saturating_add(line_total);
+    }
+    total.saturating_sub(discount)
+}
+```
